@@ -393,17 +393,34 @@ pub fn core_main() -> Option<CoreMainAction> {
             log::info!("start --service");
             crate::start_os_service();
             return None;
+        } else if args[0] == "--kvm-set-password" {
+            if args.len() == 2 {
+                if hbb_common::config::Config::set_permanent_password(&args[1]) {
+                    hbb_common::config::Config::set_option(
+                        "verification-method".to_owned(),
+                        "use-permanent-password".to_owned(),
+                    );
+                    println!("Done!");
+                } else {
+                    println!("Failed to set permanent password");
+                }
+            }
+            return None;
         } else if args[0] == "--server" {
             log::info!("start --server with user {}", crate::username());
             #[cfg(target_os = "linux")]
             {
-                hbb_common::allow_err!(crate::platform::check_autostart_config());
-                std::process::Command::new("pkill")
-                    .arg("-f")
-                    .arg(&format!("{} --tray", crate::get_app_name().to_lowercase()))
-                    .status()
-                    .ok();
-                hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
+                if crate::common::kvm_mode() {
+                    log::info!("KVM mode: skip tray / autostart check / pkill");
+                } else {
+                    hbb_common::allow_err!(crate::platform::check_autostart_config());
+                    std::process::Command::new("pkill")
+                        .arg("-f")
+                        .arg(&format!("{} --tray", crate::get_app_name().to_lowercase()))
+                        .status()
+                        .ok();
+                    hbb_common::allow_err!(crate::run_me(vec!["--tray"]));
+                }
             }
             #[cfg(windows)]
             crate::privacy_mode::restore_reg_connectivity(true, false);

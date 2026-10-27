@@ -128,6 +128,49 @@ pub fn init_sodium() {
     }
 }
 
+/// KVM 模式（`VC_KVM=1`）：采集卡画面 + CH9329 键鼠的专用无头服务。
+///
+/// 打开后：
+/// - 不拉起 `--tray` 托盘子进程（避免 GTK/显示依赖），也不 pkill 其他 tray；
+/// - 不占用 root IPC、不从桌面端同步配置（无 GUI 客户端，配置以本地文件为准）。
+pub fn kvm_mode() -> bool {
+    std::env::var("VC_KVM").ok().as_deref() == Some("1")
+}
+
+/// 把 RustDesk `[options]` 里的 `kvm-*` 配置写进环境变量，
+/// 供 `scrap` 的 KVM 采集源（`KvmConfig::from_env`）读取。
+pub fn kvm_apply_options() {
+    if !kvm_mode() {
+        return;
+    }
+    let pairs = [
+        ("kvm-device", "VC_KVM_DEVICE"),
+        ("kvm-width", "VC_KVM_WIDTH"),
+        ("kvm-height", "VC_KVM_HEIGHT"),
+        ("kvm-fps", "VC_KVM_FPS"),
+        ("kvm-serial", "VC_KVM_SERIAL"),
+        ("kvm-baud", "VC_KVM_BAUD"),
+        ("kvm-sensitivity", "VC_KVM_SENSITIVITY"),
+        ("kvm-mouse", "VC_KVM_MOUSE"),
+    ];
+    for (opt, env) in pairs {
+        let v = hbb_common::config::Config::get_option(opt);
+        if !v.trim().is_empty() {
+            std::env::set_var(env, v.trim());
+        }
+    }
+    log::info!(
+        "KVM config: device={} {}x{}@{} serial={} baud={} sens={}",
+        std::env::var("VC_KVM_DEVICE").unwrap_or_else(|_| "/dev/video0".into()),
+        std::env::var("VC_KVM_WIDTH").unwrap_or_else(|_| "1920".into()),
+        std::env::var("VC_KVM_HEIGHT").unwrap_or_else(|_| "1080".into()),
+        std::env::var("VC_KVM_FPS").unwrap_or_else(|_| "60".into()),
+        std::env::var("VC_KVM_SERIAL").unwrap_or_default(),
+        std::env::var("VC_KVM_BAUD").unwrap_or_else(|_| "115200".into()),
+        std::env::var("VC_KVM_SENSITIVITY").unwrap_or_else(|_| "1.0".into()),
+    );
+}
+
 pub fn global_init() -> bool {
     init_sodium();
     #[cfg(all(target_os = "linux", feature = "drm"))]

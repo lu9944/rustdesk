@@ -56,6 +56,9 @@ pub mod rdp_input;
 pub mod dbus;
 #[cfg(not(target_os = "android"))]
 pub mod input_service;
+#[cfg(target_os = "linux")]
+pub mod hid_api;
+pub mod ch9329;
 } else {
 mod clipboard_service {
 pub const NAME: &'static str = "";
@@ -685,7 +688,12 @@ pub async fn start_server(is_server: bool, no_server: bool) {
             }
         }
         crate::common::set_server_running(true);
-        if !cfg!(windows) || crate::is_server() {
+        crate::common::kvm_apply_options();
+        #[cfg(target_os = "linux")]
+        crate::server::ch9329::init_from_env();
+        if crate::common::kvm_mode() {
+            log::info!("KVM mode: skip ipc server / config sync");
+        } else if !cfg!(windows) || crate::is_server() {
             std::thread::spawn(move || {
                 if let Err(err) = crate::ipc::start("") {
                     log::error!("Failed to start ipc: {}", err);
@@ -728,11 +736,13 @@ pub async fn start_server(is_server: bool, no_server: bool) {
         }
         input_service::fix_key_down_timeout_loop();
         #[cfg(target_os = "linux")]
-        if input_service::wayland_use_uinput() {
+        if !crate::common::kvm_mode() && input_service::wayland_use_uinput() {
             allow_err!(input_service::setup_uinput(0, 1920, 0, 1080).await);
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        wait_initial_config_sync().await;
+        if !crate::common::kvm_mode() {
+            wait_initial_config_sync().await;
+        }
         allow_err!(crate::trusted_devices::initialize());
         #[cfg(target_os = "windows")]
         crate::platform::try_kill_broker();

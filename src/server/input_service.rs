@@ -1261,6 +1261,16 @@ pub fn handle_mouse_(
     simulate: bool,
     _show_cursor: bool,
 ) {
+    #[cfg(target_os = "linux")]
+    if crate::common::kvm_mode() {
+        // `simulate == false` 表示对端没有键鼠权限（仅观看），这类事件只是用来显示
+        // 远端光标的：不能注入被控机，否则「只看不动」时被控机光标会跟着跑；
+        // 也不能让它抢走本机脚本的租约。
+        if simulate {
+            crate::server::ch9329::handle_mouse(evt);
+        }
+        return;
+    }
     if simulate {
         handle_mouse_simulation_(evt, conn);
     }
@@ -1571,6 +1581,11 @@ pub async fn lock_screen() {
 #[inline]
 #[cfg(target_os = "linux")]
 pub fn handle_key(evt: &KeyEvent) {
+    #[cfg(target_os = "linux")]
+    if crate::common::kvm_mode() {
+        crate::server::ch9329::handle_key(evt);
+        return;
+    }
     handle_key_(evt);
 }
 

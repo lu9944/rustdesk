@@ -50,8 +50,9 @@ screencapturekit = ["cpal/screencapturekit"]
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
+serialport = "4"
 async-trait = "0.1"
-scrap = { path = "libs/scrap", features = ["wayland"] }
+scrap = { path = "libs/scrap", features = ["wayland", "kvm"] }
 hbb_common = { path = "libs/hbb_common", features = ["webrtc"] }
 base = { path = "libs/base" }
 serde_derive = "1.0"

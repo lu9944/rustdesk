@@ -38,6 +38,8 @@ cfg_if! {
     }
 }
 
+#[cfg(all(target_os = "linux", feature = "kvm"))]
+pub mod kvm;
 pub mod codec;
 pub mod convert;
 #[cfg(feature = "hwcodec")]

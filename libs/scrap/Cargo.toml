@@ -21,6 +21,8 @@ wayland = ["gstreamer", "gstreamer-app", "gstreamer-video", "dbus", "tracing", "
 # common/mod.rs, so `scrap/drm` on its own would compile nothing. The root crate happens to always
 # enable `scrap/wayland`, which is what hid this.
 drm = ["wayland", "base/wayland_probe"]
+# KVM 采集源（采集卡 → RGBA），依赖 gstreamer；隐含 wayland 以复用 linux.rs 的 Display/Capturer
+kvm = ["gstreamer", "gstreamer-app", "gstreamer-video", "wayland"]
 mediacodec = ["ndk"]
 linux-pkg-config = ["dep:pkg-config"]
 hwcodec = ["dep:hwcodec"]
