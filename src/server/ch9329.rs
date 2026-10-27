@@ -171,6 +171,7 @@ impl Ch9329 {
 
     /// 相对位移：CH9329 单帧位移是 i8，超过 ±120 分帧发送。
     pub fn mouse_rel(&mut self, buttons: u8, dx: i32, dy: i32) {
+        self.buttons = buttons & 0x07;
         let dx = (dx as f64 * self.sensitivity).round() as i32;
         let dy = (dy as f64 * self.sensitivity).round() as i32;
         let mut remain_x = dx.clamp(-MAX_REL, MAX_REL);
@@ -210,6 +211,7 @@ impl Ch9329 {
     }
 
     pub fn mouse_abs(&mut self, buttons: u8, x: i32, y: i32) {
+        self.buttons = buttons & 0x07;
         self.last_abs = Some((x, y));
         if self.absolute {
             self.send_abs(buttons, x, y, 0);
@@ -219,6 +221,7 @@ impl Ch9329 {
     }
 
     pub fn mouse_wheel(&mut self, buttons: u8, delta: i32) {
+        self.buttons = buttons & 0x07;
         if self.absolute {
             let (x, y) = self.last_abs.unwrap_or((0, 0));
             self.send_abs(buttons, x, y, delta.clamp(-CHUNK, CHUNK));
@@ -449,8 +452,8 @@ pub fn init_from_env() {
     if !crate::common::kvm_mode() {
         return;
     }
-    // 即使串口没打开也要起接口：脚本能通过它查到状态，而且串口可能是被自动化
-    // 软件临时占着，等它退出后这里重连上来就能用。
+    // 即使串口没打开也要起接口：脚本能通过它查到状态。
+    // 串口只在启动时尝试连接一次；启动时被占用/未插入的话，需要重启服务。
     start_hid_api();
     let name = std::env::var("VC_KVM_SERIAL").unwrap_or_default();
     if name.trim().is_empty() {
@@ -963,6 +966,21 @@ mod tests {
         assert_eq!(ch.buttons, 0x03);
         ch.set_buttons(false, 0x01);
         assert_eq!(ch.buttons, 0x02);
+    }
+
+    /// HID API 直接传当前按键位图，也必须同步到 `buttons`，
+    /// 否则脚本按住鼠标键后断线，`release_all()` 不会补发抬起帧。
+    #[test]
+    fn api_mouse_buttons_are_tracked() {
+        let mut ch = Ch9329::new();
+        ch.mouse_abs(0x01, 10, 10);
+        assert_eq!(ch.buttons, 0x01);
+        ch.mouse_rel(0x03, 5, 5);
+        assert_eq!(ch.buttons, 0x03);
+        ch.mouse_wheel(0x02, 1);
+        assert_eq!(ch.buttons, 0x02);
+        ch.mouse_abs(0, 10, 10);
+        assert_eq!(ch.buttons, 0);
     }
 
     #[test]
