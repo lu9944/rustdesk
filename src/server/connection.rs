@@ -1122,6 +1122,16 @@ impl Connection {
                         );
                     }
                     MessageInput::Key((mut msg, press)) => {
+                        #[cfg(target_os = "linux")]
+                        if crate::common::kvm_mode() {
+                            // KVM：保留客户端原始语义（down=按住、press=客户端自动重复、其余=松开），
+                            // 直接交给 CH9329 维护按键状态。
+                            // 不能走下面的“按下即点击”合成：那会把一次按下拆成
+                            // 按下+抬起，再靠去抖把释放推迟几百毫秒，单点方向键就会
+                            // 变成长按自动重复。
+                            crate::server::ch9329::handle_key(&msg);
+                            continue;
+                        }
                         // Set the press state to false, use `down` only in `handle_key()`.
                         msg.press = false;
                         if press {
@@ -6060,6 +6070,12 @@ mod raii {
             // Clear per-connection state to avoid stale behavior if conn ids are reused.
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             clear_relative_mouse_active(self.0);
+            // KVM 模式：连接断开时释放远程自己按下的键，避免被控机卡键。
+            // 走 hid_api 是为了不误伤持有租约的本机脚本（观看者掉线不该打断自动化）。
+            #[cfg(target_os = "linux")]
+            if crate::common::kvm_mode() {
+                crate::server::hid_api::on_remote_disconnect();
+            }
             AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != self.0);
             let remote_count = AUTHED_CONNS
                 .lock()
