@@ -587,7 +587,7 @@ impl Connection {
         );
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
+        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned, id));
         let mut second_timer = crate::rustdesk_interval(time::interval(Duration::from_secs(1)));
 
         #[cfg(feature = "unix-file-copy-paste")]
@@ -1099,7 +1099,7 @@ impl Connection {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
+    fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender, conn_id: i32) {
         let mut block_input_mode = false;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
@@ -1129,7 +1129,7 @@ impl Connection {
                             // 不能走下面的“按下即点击”合成：那会把一次按下拆成
                             // 按下+抬起，再靠去抖把释放推迟几百毫秒，单点方向键就会
                             // 变成长按自动重复。
-                            crate::server::ch9329::handle_key(&msg);
+                            crate::server::ch9329::handle_key(&msg, conn_id);
                             continue;
                         }
                         // Set the press state to false, use `down` only in `handle_key()`.
@@ -6074,7 +6074,7 @@ mod raii {
             // 走 hid_api 是为了不误伤持有租约的本机脚本（观看者掉线不该打断自动化）。
             #[cfg(target_os = "linux")]
             if crate::common::kvm_mode() {
-                crate::server::hid_api::on_remote_disconnect();
+                crate::server::hid_api::on_remote_disconnect(self.0);
             }
             AUTHED_CONNS.lock().unwrap().retain(|c| c.conn_id != self.0);
             let remote_count = AUTHED_CONNS

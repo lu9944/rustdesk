@@ -144,7 +144,10 @@ pub fn kvm_apply_options() {
         ("kvm-serial", "VC_KVM_SERIAL"),
         ("kvm-baud", "VC_KVM_BAUD"),
         ("kvm-sensitivity", "VC_KVM_SENSITIVITY"),
+        ("kvm-acceleration", "VC_KVM_ACCELERATION"),
+        ("kvm-auto-resolution", "VC_KVM_AUTO_RESOLUTION"),
         ("kvm-mouse", "VC_KVM_MOUSE"),
+        ("kvm-release-merge-ms", "VC_KVM_RELEASE_MERGE_MS"),
     ];
     for (opt, env) in pairs {
         let v = hbb_common::config::Config::get_option(opt);
@@ -153,7 +156,7 @@ pub fn kvm_apply_options() {
         }
     }
     log::info!(
-        "KVM config: device={} {}x{}@{} serial={} baud={} sens={}",
+        "KVM config: device={} {}x{}@{} serial={} baud={} sens={} accel={} auto_res={}",
         std::env::var("VC_KVM_DEVICE").unwrap_or_else(|_| "/dev/video0".into()),
         std::env::var("VC_KVM_WIDTH").unwrap_or_else(|_| "1920".into()),
         std::env::var("VC_KVM_HEIGHT").unwrap_or_else(|_| "1080".into()),
@@ -161,6 +164,8 @@ pub fn kvm_apply_options() {
         std::env::var("VC_KVM_SERIAL").unwrap_or_default(),
         std::env::var("VC_KVM_BAUD").unwrap_or_else(|_| "115200".into()),
         std::env::var("VC_KVM_SENSITIVITY").unwrap_or_else(|_| "1.0".into()),
+        std::env::var("VC_KVM_ACCELERATION").unwrap_or_else(|_| "0.0".into()),
+        std::env::var("VC_KVM_AUTO_RESOLUTION").unwrap_or_else(|_| "0".into()),
     );
 }
 

@@ -1045,7 +1045,7 @@ pub fn handle_mouse_(
         // 远端光标的：不能注入被控机，否则「只看不动」时被控机光标会跟着跑；
         // 也不能让它抢走本机脚本的租约。
         if simulate {
-            crate::server::ch9329::handle_mouse(evt);
+            crate::server::ch9329::handle_mouse(evt, conn);
         }
         return;
     }
@@ -1347,9 +1347,14 @@ pub async fn lock_screen() {
 #[inline]
 #[cfg(target_os = "linux")]
 pub fn handle_key(evt: &KeyEvent) {
-    #[cfg(target_os = "linux")]
+    handle_key_with_conn(evt, 0);
+}
+
+#[inline]
+#[cfg(target_os = "linux")]
+pub fn handle_key_with_conn(evt: &KeyEvent, conn_id: i32) {
     if crate::common::kvm_mode() {
-        crate::server::ch9329::handle_key(evt);
+        crate::server::ch9329::handle_key(evt, conn_id);
         return;
     }
     handle_key_(evt);

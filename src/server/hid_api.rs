@@ -18,7 +18,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -66,6 +66,8 @@ struct Client {
 static OWNER: AtomicU8 = AtomicU8::new(0);
 /// 持有租约的连接 id（只有它自己能写入/续租/释放）
 static LEASE_ID: AtomicU64 = AtomicU64::new(0);
+/// 最近一次产生远程输入的连接 id；只有这个连接断开才释放远程按键
+static REMOTE_CONN: AtomicI32 = AtomicI32::new(0);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -119,7 +121,7 @@ pub fn start() {
 /// 远程输入到达前调用。返回 false 表示这次输入应当丢弃（脚本持有租约且禁止抢占）。
 ///
 /// 必须在拿 `CH9329` 锁**之前**调用：抢占时会调用 `release_all()`，那里也会拿锁。
-pub fn on_remote_input() -> bool {
+pub fn on_remote_input(conn_id: i32) -> bool {
     if owner() == Owner::Api {
         if !*PREEMPT {
             return false;
@@ -127,9 +129,17 @@ pub fn on_remote_input() -> bool {
         // 先让出租约再释放按键，避免脚本在这中间又发一帧
         set_owner(Owner::None);
         LEASE_ID.store(0, Ordering::SeqCst);
-        ch9329::release_all();
+        ch9329::release_all_reason(&format!("preempted by remote conn {conn_id}"));
         broadcast(&json!({ "event": "preempted", "by": "remote" }));
         log::warn!("HID API: 租约被远程输入抢占，已释放脚本按下的键");
+    }
+    let previous = REMOTE_CONN.swap(conn_id, Ordering::SeqCst);
+    if owner() == Owner::Remote && previous != conn_id {
+        log::debug!(
+            "HID API: remote input owner changed from conn {} to {}",
+            previous,
+            conn_id
+        );
     }
     set_owner(Owner::Remote);
     true
@@ -137,14 +147,25 @@ pub fn on_remote_input() -> bool {
 
 /// 远程连接断开时调用（替代原来无条件的 `release_all()`）。
 ///
-/// 只释放「远程自己」的按键状态：脚本持有租约时，一个观看者掉线不应该把自动化
-/// 正在按住的键冲掉。
-pub fn on_remote_disconnect() {
-    if owner() == Owner::Remote {
-        set_owner(Owner::None);
-        LEASE_ID.store(0, Ordering::SeqCst);
-        ch9329::release_all();
+/// 只释放「产生远程输入的那个连接」的按键状态：观看者/文件传输/摄像头
+/// 连接断开，不应该把正在操作的控制连接按住的键冲掉。
+pub fn on_remote_disconnect(conn_id: i32) {
+    if owner() != Owner::Remote {
+        return;
     }
+    let remote_conn = REMOTE_CONN.load(Ordering::SeqCst);
+    if remote_conn != conn_id && remote_conn != 0 {
+        log::debug!(
+            "HID API: ignore disconnect of conn {} (remote input owner is {})",
+            conn_id,
+            remote_conn
+        );
+        return;
+    }
+    set_owner(Owner::None);
+    LEASE_ID.store(0, Ordering::SeqCst);
+    REMOTE_CONN.store(0, Ordering::SeqCst);
+    ch9329::release_all_reason(&format!("remote conn {conn_id} disconnected"));
 }
 
 // ─── socket 创建 ─────────────────────────────────────
@@ -241,7 +262,7 @@ fn spawn_client(stream: UnixStream) {
         if owner() == Owner::Api && LEASE_ID.load(Ordering::SeqCst) == id {
             set_owner(Owner::None);
             LEASE_ID.store(0, Ordering::SeqCst);
-            ch9329::release_all();
+            ch9329::release_all_reason("api client disconnected");
             log::info!("HID API: 客户端断开，已释放租约");
         }
     });
@@ -277,7 +298,7 @@ fn spawn_watchdog() {
         if expired {
             set_owner(Owner::None);
             LEASE_ID.store(0, Ordering::SeqCst);
-            ch9329::release_all();
+            ch9329::release_all_reason("lease expired");
             broadcast(&json!({ "event": "lease_expired" }));
             log::info!("HID API: 租约超时，已释放按键");
         }
@@ -320,13 +341,14 @@ fn dispatch(op: &str, req: &Value, client: u64) -> String {
             if owner() == Owner::Api && LEASE_ID.load(Ordering::SeqCst) == client {
                 set_owner(Owner::None);
                 LEASE_ID.store(0, Ordering::SeqCst);
+                REMOTE_CONN.store(0, Ordering::SeqCst);
                 *DEADLINE.lock().unwrap() = None;
-                ch9329::release_all();
+                ch9329::release_all_reason("api release");
             }
             json!({ "ok": true, "owner": owner().as_str() }).to_string()
         }
         "release_all" => {
-            ch9329::release_all();
+            ch9329::release_all_reason("api release_all");
             json!({ "ok": true }).to_string()
         }
         "key" => {
@@ -456,6 +478,7 @@ fn claim(ttl: Duration, client: u64) -> Value {
         }),
         _ => {
             set_owner(Owner::Api);
+            REMOTE_CONN.store(0, Ordering::SeqCst);
             LEASE_ID.store(client, Ordering::SeqCst);
             *DEADLINE.lock().unwrap() = Some(Instant::now() + ttl);
             json!({ "ok": true, "owner": "api", "ttl_ms": ttl.as_millis() as u64 })
@@ -498,14 +521,24 @@ fn state() -> String {
         .unwrap()
         .as_ref()
         .map(|p| p.to_string_lossy().to_string());
+    let (mouse_coalesced, mouse_flushed) = ch9329::mouse_stats();
+    let (serial_frames, serial_errors, serial_reconnects, last_serial_error) =
+        ch9329::serial_stats();
     json!({
         "ok": true,
         "connected": connected,
         "owner": owner().as_str(),
+        "remote_conn": REMOTE_CONN.load(Ordering::SeqCst),
         "lease_ms_left": lease_left,
         "mods": mods,
         "keys": keys,
         "buttons": buttons,
+        "mouse_coalesced": mouse_coalesced,
+        "mouse_flushed": mouse_flushed,
+        "serial_frames": serial_frames,
+        "serial_errors": serial_errors,
+        "serial_reconnects": serial_reconnects,
+        "last_serial_error": last_serial_error,
         "sock": sock,
         "preempt": *PREEMPT,
     })
@@ -554,8 +587,9 @@ mod tests {
 
         // 远程操作中不能拿租约
         set_owner(Owner::Remote);
+        REMOTE_CONN.store(1, Ordering::SeqCst);
         assert_eq!(call("claim", json!({}))["error"], "busy");
-        on_remote_disconnect();
+        on_remote_disconnect(1);
         assert_eq!(owner(), Owner::None);
 
         // 正常取租约 → 串口没打开时写操作报 not_connected
@@ -576,12 +610,26 @@ mod tests {
         );
 
         // 远程输入抢占：租约归远程，之后 claim 拿不到
-        assert!(on_remote_input());
+        assert!(on_remote_input(1));
         assert_eq!(owner(), Owner::Remote);
+        assert_eq!(
+            call("state", json!({}))["remote_conn"],
+            1,
+            "state 要能看出是哪个连接在操作"
+        );
         assert_eq!(call("claim", json!({}))["error"], "busy");
 
+        // 别的连接（观看者/文件传输）断开不能释放正在操作的连接
+        on_remote_disconnect(2);
+        assert_eq!(owner(), Owner::Remote);
+        assert_eq!(
+            call("state", json!({}))["remote_conn"],
+            1,
+            "非 owner 断开不应改变远程 owner"
+        );
+
         // 远程断开后租约清空，脚本可以重新拿
-        on_remote_disconnect();
+        on_remote_disconnect(1);
         assert_eq!(owner(), Owner::None);
         assert_eq!(call("claim", json!({}))["owner"], "api");
 
