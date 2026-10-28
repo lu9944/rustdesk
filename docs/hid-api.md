@@ -381,7 +381,7 @@ VC_HID_PREEMPT=0
 - `down=true` 把键加入 6 键数组；已经按住则无变化。数组满 6 个时新键会被忽略。
 - `mods` 是**完整状态**而不是增量：`key` 每次调用都会把芯片的修饰键设置为该值（松开时也一样）。按住组合键时请每次带上当前 `mods`，或者直接用 `key_press`。
 - `down=false, press=true`（且该键当前没被按住）会先按下再立即抬起，等于一次点击；如果键已经按住，则什么都不做（用于兼容客户端自动重复）。
-- `down=false, press=false` 是普通松开，但会经过 **最多 60ms 的合并窗口**（`RELEASE_MERGE`）才真正上报，用于把 Linux 客户端的「松开+按下」自动重复对合并成长按。需要立刻抬起时用 `key_press` 或 `release_all`。
+- `down=false, press=false` 是普通松开：短按（按住 <250ms）立即上报；按住超过 250ms 的键才进入最多 60ms 的合并窗口，用于把 Linux 客户端的「松开+按下」自动重复对合并成长按。需要立即抬起时用 `key_press` 或 `release_all`。
 - `down=true` 和 `press=true` 同时出现时按 `down` 处理。
 - 修饰键不要用 `usage=0xE0–0xE7` 发送，使用 `mods` 位图。
 
@@ -631,7 +631,7 @@ API 只接受 0–7，即左/右/中三键；侧键不在当前接口范围内�
 {"op":"key","usage":26,"down":false}
 ```
 
-上面是按住再松开 `W`；松开最多 60ms 后上报。
+上面是按住再松开 `W`；短按会立即释放，按住超过 250ms 的键在松开后最多再等 60ms 上报。
 
 需要立即全部松开时调用：
 
@@ -682,7 +682,7 @@ API 只接受 0–7，即左/右/中三键；侧键不在当前接口范围内�
 - 所有写操作共用一把全局锁，最终串行写到 CH9329；不会出现半帧交织。
 - `key` 最多同时按 6 个键，超过的新键会被忽略。
 - `text` 约 12ms/字符，且会阻塞该客户端的后续请求；其他客户端仍可 `state`，但写操作要等锁。
-- 普通松开有最多 `kvm-release-merge-ms`（默认 60ms）的合并窗口；对延迟敏感的点击请用 `key_press`。
+- 短按（按住 <250ms）松开立即上报；长按超过 250ms 的键，松开后最多有 `kvm-release-merge-ms`（默认 60ms）的合并窗口；对延迟敏感的点击请用 `key_press`。
 - 鼠标移动会在服务端按 5ms 合并：绝对坐标 latest-wins，相对位移累加；按键/滚轮到达时先 flush 之前的移动，保证顺序。
 - `state` 返回里的 `mouse_coalesced` / `mouse_flushed` 可以用来确认合并比例；合并计数远大于写出计数说明高频移动被有效压缩。
 - `serial_frames` / `serial_errors` / `serial_reconnects` / `last_serial_error` 用来判断串口是否稳定；`serial_reconnects` 增长说明运行中发生过拔插或写失败。
