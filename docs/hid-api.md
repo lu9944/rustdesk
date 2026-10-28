@@ -68,6 +68,9 @@ kvm-baud = "115200"
 kvm-mouse = "absolute"   # absolute（默认）或 relative
 kvm-width = "1920"
 kvm-height = "1080"
+kvm-release-merge-ms = "60"  # 松开合并窗口，10–200ms
+kvm-acceleration = "0.0"     # 相对鼠标加速，0 = 关闭
+kvm-auto-resolution = "0"    # 1 = 用采集卡实际帧尺寸更新绝对坐标
 ```
 
 串口设备建议使用 `/dev/serial/by-id/...` 稳定路径。运行 RustDesk 的用户需要对串口有读写权限（通常加入 `dialout` 组）。
@@ -121,7 +124,7 @@ sudo install -d -m 2775 -g vc-hid /run/video-console
 响应：
 
 ```json
-{"ok":true,"connected":true,"owner":"none","lease_ms_left":null,"mods":0,"keys":[0,0,0,0,0,0],"buttons":0,"sock":"/run/video-console/hid.sock","preempt":true}
+{"ok":true,"connected":true,"owner":"none","remote_conn":0,"lease_ms_left":null,"mods":0,"keys":[0,0,0,0,0,0],"buttons":0,"mouse_coalesced":0,"mouse_flushed":0,"serial_frames":0,"serial_errors":0,"serial_reconnects":0,"last_serial_error":null,"sock":"/run/video-console/hid.sock","preempt":true}
 ```
 
 事件（没有 `ok` 字段，用 `event` 区分）：
@@ -531,6 +534,12 @@ VC_HID_PREEMPT=0
 | Numpad `+` | `0x57` | Numpad Enter | `0x58` |
 | Numpad 1–9 | `0x59`–`0x61` | Numpad 0 | `0x62` |
 | Numpad `.` | `0x63` | Numpad `=` | `0x67` |
+| 静音 | `0x7F` | 音量 + | `0x80` |
+| 音量 - | `0x81` | 播放/暂停 | `0xCD` |
+| 上一首 | `0xB6` | 下一首 | `0xB5` |
+| 停止 | `0xB7` | F13–F24 | `0x68`–`0x73` |
+
+> `Ctrl+Alt+Del`、`LockScreen`（Win+L）由 KVM 模式内部展开成组合键，不经过 `key` 接口。
 
 ### 7.2 `mods` 修饰键位图
 
@@ -673,7 +682,12 @@ API 只接受 0–7，即左/右/中三键；侧键不在当前接口范围内�
 - 所有写操作共用一把全局锁，最终串行写到 CH9329；不会出现半帧交织。
 - `key` 最多同时按 6 个键，超过的新键会被忽略。
 - `text` 约 12ms/字符，且会阻塞该客户端的后续请求；其他客户端仍可 `state`，但写操作要等锁。
-- 普通松开有最多 60ms 的合并窗口；对延迟敏感的点击请用 `key_press`。
+- 普通松开有最多 `kvm-release-merge-ms`（默认 60ms）的合并窗口；对延迟敏感的点击请用 `key_press`。
+- 鼠标移动会在服务端按 5ms 合并：绝对坐标 latest-wins，相对位移累加；按键/滚轮到达时先 flush 之前的移动，保证顺序。
+- `state` 返回里的 `mouse_coalesced` / `mouse_flushed` 可以用来确认合并比例；合并计数远大于写出计数说明高频移动被有效压缩。
+- `serial_frames` / `serial_errors` / `serial_reconnects` / `last_serial_error` 用来判断串口是否稳定；`serial_reconnects` 增长说明运行中发生过拔插或写失败。
+- 相对模式默认是线性 `kvm-sensitivity`；设置 `kvm-acceleration > 0` 后，会按移动速度叠加一个加速因子（速度越快放大越多，最大 3 倍）。
+- `kvm-auto-resolution=1` 时，绝对坐标会用采集卡实际帧尺寸更新；如果采集卡对目标分辨率做了缩放，保持 `0` 并使用 `kvm-width/height` 指定目标分辨率。
 - 相对移动和滚轮会按 ±120 分帧；一次很大的移动会产生多帧串口数据。
 - 串口默认 115200，实际吞吐有限；高频鼠标移动建议合并后再发。
 
@@ -694,8 +708,9 @@ API 只接受 0–7，即左/右/中三键；侧键不在当前接口范围内�
 ### `not_connected`
 
 - `VC_KVM_SERIAL` 为空、路径错误、用户没有串口权限，或串口被别的程序占用。
-- 当前实现只在服务启动时连接一次串口；如果启动时串口不在/被占用，需要释放串口后**重启 RustDesk 服务**。
-- 日志里会有 `CH9329 connected: ...` 或 `CH9329 open ... failed`。
+- 串口支持后台自动重连：启动时不在/被占用，或运行中拔插、写失败，会每 2 秒重试一次；重连成功后会先发一帧全释放，避免被控机卡键。
+- 日志里会有 `CH9329 connected: ...`、`CH9329 open ... failed` 或 `still unavailable; retrying every 2s`。
+- 如果串口一直被别的程序占用，仍需先释放占用者；RustDesk 不会去抢已经打开的串口。
 
 ### `busy`
 
@@ -713,14 +728,29 @@ API 只接受 0–7，即左/右/中三键；侧键不在当前接口范围内�
 - 确认 `kvm-width` / `kvm-height` 与被控机分辨率一致。
 - 滚轮前先发一次 `mouse_abs`，或改用 `VC_KVM_MOUSE=relative` + `mouse_rel`。
 
+### 键盘事件日志（定位 Esc / 重复键）
+
+启动时设置 `VC_KVM_KEY_DEBUG=1`，会打印每条键事件、按键状态和实际发给 CH9329 的键盘帧：
+
+```text
+KVM key: conn=3 down=true press=false union=Chr(9) mods=[]
+KVM key evt #12: usage=0x29 down=true press=false mods=0x00 keys=[] pending={}
+KVM kb frame: mods=0x00 keys=[0x29] connected=true
+KVM key evt #13: usage=0x29 down=false press=false mods=0x00 keys=[0x29] pending={}
+KVM key merge timeout: released [0x29] keys=[]
+```
+
+- 一次正常轻点应看到一组 down/up；如果一次轻点出现多组 `down=true`，说明是客户端重复发送。
+- 如果日志里只有一组 down/up，但目标机仍收到多次 Esc，说明是目标 OS 的自动重复（按住超过其重复延迟）或串口帧问题。
+- `KVM release_all: reason=...` 会指出是谁释放了按键（连接断开、脚本抢占、租约超时等）；如果不是你预期的，重点看这个 reason。
+
 ## 12. 已知限制
 
-- 只支持 ASCII 文本输入，没有 IME/中文输入。
-- 只支持键盘 usage 1–231，不支持多媒体键、Consumer Control 等。
+- 文本输入只展开 ASCII 可打印字符；没有 IME/中文输入，非 ASCII 字符会被跳过。
+- 支持键盘 usage 1–231 以及常用媒体键（静音/音量/播放/上一首/下一首/停止）、F13–F24、常用国际键；浏览器键（0x221 及以上）超出单字节 HID 报文，暂不支持。
 - 没有独立的“设置修饰键”命令；鼠标操作也不能带修饰键（Ctrl+点击暂不支持）。
-- 绝对鼠标坐标依赖配置的分辨率；`wheel` 在绝对模式下依赖最近一次 `mouse_abs`。
+- 绝对鼠标坐标依赖 `kvm-width` / `kvm-height`，或开启 `kvm-auto-resolution` 后使用采集帧尺寸；`wheel` 在绝对模式下依赖最近一次 `mouse_abs`。
 - `owner=remote` 是粘性的，远程不断开脚本就抢不回租约（除非 `VC_HID_PREEMPT=0`）。
-- 串口只在服务启动时连接一次，没有自动重连。
 - socket 没有认证，安全边界完全依赖文件系统权限。
 - 一个进程只能接一个 CH9329；多台被控机需要多实例/多串口。
 

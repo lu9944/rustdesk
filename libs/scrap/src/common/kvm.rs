@@ -8,14 +8,34 @@
 //! - `VC_KVM_DEVICE`      采集设备，默认 `/dev/video0`
 //! - `VC_KVM_WIDTH/HEIGHT/FPS` 目标分辨率与帧率，默认 1920x1080@60
 
-use std::{io, time::Duration};
+use std::{
+    io,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
 
 use gstreamer as gst;
-use hbb_common::log;
 use gstreamer::prelude::*;
 use gstreamer_app::AppSink;
+use hbb_common::log;
 
 use crate::{Frame, PixelBuffer, Pixfmt, TraitCapturer};
+
+/// 采集卡实际输出帧的宽高，供 CH9329 绝对坐标映射使用。
+/// 只在帧尺寸变化时更新；未收到第一帧前为 0。
+static FRAME_WIDTH: AtomicUsize = AtomicUsize::new(0);
+static FRAME_HEIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// 当前采集帧尺寸；未就绪时返回 None。
+pub fn frame_size() -> Option<(usize, usize)> {
+    let w = FRAME_WIDTH.load(Ordering::Relaxed);
+    let h = FRAME_HEIGHT.load(Ordering::Relaxed);
+    if w > 0 && h > 0 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvmConfig {
@@ -130,6 +150,13 @@ impl TraitCapturer for KvmCapturer {
             .map_err(|_| io::Error::new(io::ErrorKind::Other, "buffer map failed"))?;
         let width = info.width() as usize;
         let height = info.height() as usize;
+        if FRAME_WIDTH.load(Ordering::Relaxed) != width
+            || FRAME_HEIGHT.load(Ordering::Relaxed) != height
+        {
+            FRAME_WIDTH.store(width, Ordering::Relaxed);
+            FRAME_HEIGHT.store(height, Ordering::Relaxed);
+            log::info!("KVM capture frame size: {width}x{height}");
+        }
         let stride = info.stride()[0] as usize;
         let row = width * 4;
         if height == 0 || stride < row {
