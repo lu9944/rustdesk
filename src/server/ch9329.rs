@@ -145,6 +145,10 @@ pub struct Ch9329 {
     absolute: bool,
     /// 最近一次绝对坐标（滚轮事件复用）
     last_abs: Option<(i32, i32)>,
+    /// 最近一次移动是否为相对位移。滚轮要跟随移动模式：
+    /// 相对移动后滚轮若走绝对报文，会跳到旧的 last_abs（例如屏幕最右）。
+    /// 初始为 true，避免首次滚轮时还没有 last_abs 就跳到 (0,0)。
+    last_move_relative: bool,
     /// 待释放的按键（Linux 客户端的自动重复是“松开+按下”成对到达，稍等再释放以合并）
     pending_release: std::collections::HashMap<u8, std::time::Instant>,
     /// 每个键本次按下的时刻：用于区分“普通点按”和“按住后的自动重复”。
@@ -187,6 +191,7 @@ impl Ch9329 {
             height: 1080,
             absolute: true,
             last_abs: None,
+            last_move_relative: true,
             pending_release: Default::default(),
             down_at: Default::default(),
             sticky_modifier: None,
@@ -305,6 +310,7 @@ impl Ch9329 {
     /// 相对位移：CH9329 单帧位移是 i8，超过 ±120 分帧发送。
     pub fn mouse_rel(&mut self, buttons: u8, dx: i32, dy: i32) {
         self.buttons = buttons & 0x07;
+        self.last_move_relative = true;
         let (dx, dy) = self.scaled_delta(dx, dy);
         let mut remain_x = dx.clamp(-MAX_REL, MAX_REL);
         let mut remain_y = dy.clamp(-MAX_REL, MAX_REL);
@@ -362,16 +368,21 @@ impl Ch9329 {
     pub fn mouse_abs(&mut self, buttons: u8, x: i32, y: i32) {
         self.buttons = buttons & 0x07;
         self.last_abs = Some((x, y));
+        self.last_move_relative = false;
         if self.absolute {
             self.send_abs(buttons, x, y, 0);
         } else {
+            // mouse_abs_to_rel 内部会调用 mouse_rel，届时会重新标记为相对模式。
             self.mouse_abs_to_rel(buttons, x, y);
         }
     }
 
     pub fn mouse_wheel(&mut self, buttons: u8, delta: i32) {
         self.buttons = buttons & 0x07;
-        if self.absolute {
+        // 只有“绝对模式 + 最近一次确实是绝对移动”时才复用 last_abs；
+        // 相对模式或最近一次是相对移动时，滚轮必须走相对报文，否则会跳到
+        // 旧的绝对坐标（典型现象：滚轮一滚鼠标飞到屏幕最右）。
+        if self.absolute && !self.last_move_relative {
             let (x, y) = self.last_abs.unwrap_or((0, 0));
             self.send_abs(buttons, x, y, delta.clamp(-CHUNK, CHUNK));
             return;
