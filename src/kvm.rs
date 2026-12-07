@@ -23,8 +23,8 @@ fn sock_path() -> String {
         .unwrap_or_else(|| DEFAULT_SOCK.to_owned())
 }
 
-/// 查询 KVM agent 的 `state`；agent 未运行时返回 None。
-fn query_agent() -> Option<Value> {
+/// 向 KVM agent 发一条命令并读取 JSON 应答；agent 未运行时返回 None。
+fn agent_call(req: Value) -> Option<Value> {
     let mut stream = UnixStream::connect(sock_path()).ok()?;
     stream
         .set_read_timeout(Some(Duration::from_millis(800)))
@@ -32,10 +32,17 @@ fn query_agent() -> Option<Value> {
     stream
         .set_write_timeout(Some(Duration::from_millis(800)))
         .ok()?;
-    stream.write_all(b"{\"op\":\"state\"}\n").ok()?;
+    stream
+        .write_all(format!("{req}\n").as_bytes())
+        .ok()?;
     let mut line = String::new();
     BufReader::new(stream).read_line(&mut line).ok()?;
     serde_json::from_str(&line).ok()
+}
+
+/// 查询 KVM agent 的 `state`；agent 未运行时返回 None。
+fn query_agent() -> Option<Value> {
+    agent_call(json!({ "op": "state" }))
 }
 
 fn service_active() -> bool {
@@ -75,6 +82,9 @@ fn hid_status(agent: Option<&Value>) -> Value {
         "firmware": agent.get("firmware").cloned().unwrap_or(Value::Null),
         "usb_enum": agent.get("usb_enum").cloned().unwrap_or(Value::Null),
         "baud": agent.get("baud").cloned().unwrap_or(Value::Null),
+        "temporary_password": agent.get("temporary_password").cloned().unwrap_or(Value::Null),
+        "permanent_password_set": agent.get("permanent_password_set").cloned().unwrap_or(Value::Bool(false)),
+        "verification_method": agent.get("verification_method").cloned().unwrap_or(Value::Null),
         "owner": agent.get("owner").cloned().unwrap_or(Value::Null),
         "remote_conn": agent.get("remote_conn").cloned().unwrap_or(Value::Null),
         "lease_ms_left": agent.get("lease_ms_left").cloned().unwrap_or(Value::Null),
@@ -110,6 +120,34 @@ fn status_value() -> Value {
 /// 桌面端 KVM 面板轮询的 JSON 状态。
 pub fn status_json() -> String {
     status_value().to_string()
+}
+
+fn op_result(resp: Option<Value>) -> String {
+    let err = match resp {
+        Some(v) if v.get("ok").and_then(|b| b.as_bool()) == Some(true) => None,
+        Some(v) => v
+            .get("error")
+            .and_then(|e| e.as_str())
+            .map(|s| s.to_owned()),
+        None => Some("KVM agent 未运行".to_owned()),
+    };
+    let mut value = status_value();
+    if let Some(e) = err {
+        value["error"] = json!(e);
+    }
+    value.to_string()
+}
+
+/// 设置 KVM agent 的永久连接密码（由 agent 写入自己的配置）。
+pub fn set_password(password: &str) -> String {
+    op_result(agent_call(
+        json!({ "op": "set_password", "password": password }),
+    ))
+}
+
+/// 重新生成 KVM agent 的一次性密码。
+pub fn update_temporary_password() -> String {
+    op_result(agent_call(json!({ "op": "update_password" })))
 }
 
 fn systemctl(action: &str) -> Result<(), String> {

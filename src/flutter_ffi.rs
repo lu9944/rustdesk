@@ -1044,6 +1044,31 @@ pub fn main_kvm_set_enabled(enabled: bool) -> String {
     }
 }
 
+/// 设置 KVM agent 的永久密码，返回更新后的状态 JSON。
+pub fn main_kvm_set_password(password: String) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        crate::kvm::set_password(&password)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = password;
+        r#"{"supported":false}"#.to_owned()
+    }
+}
+
+/// 刷新 KVM agent 的一次性密码，返回更新后的状态 JSON。
+pub fn main_kvm_update_temporary_password() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        crate::kvm::update_temporary_password()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        r#"{"supported":false}"#.to_owned()
+    }
+}
+
 pub fn main_get_error() -> String {
     get_error()
 }

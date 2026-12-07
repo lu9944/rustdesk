@@ -325,6 +325,15 @@ VC_HID_PREEMPT=0
   "firmware": "V1.0",
   "usb_enum": 1,
   "baud": 921600,
+  "device_id": "1772879437",
+  "temporary_password": "vc79zh",
+  "permanent_password_set": true,
+  "verification_method": "",
+  "kvm_device": "auto",
+  "kvm_width": "1920",
+  "kvm_height": "1080",
+  "kvm_fps": "60",
+  "kvm_format": "auto",
   "mouse_coalesced": 0,
   "mouse_flushed": 0,
   "serial_frames": 0,
@@ -351,6 +360,13 @@ VC_HID_PREEMPT=0
 | `firmware` | 芯片版本，例如 `V1.0` |
 | `usb_enum` | 芯片 USB 端是否已被被控机枚举：1 是 |
 | `baud` | 实际连接的波特率 |
+| `device_id` | KVM agent 的 RustDesk 设备 ID |
+| `temporary_password` | 当前一次性密码（面板显示，可刷新） |
+| `permanent_password_set` | 是否已设置永久密码（只存哈希，不能反显） |
+| `verification_method` | `""`（一次性 + 永久都可用）/ `use-permanent-password` / `use-temporary-password` |
+| `kvm_device` | 采集设备配置（`auto` 或 `/dev/videoN`） |
+| `kvm_width` / `kvm_height` / `kvm_fps` | 采集目标分辨率/帧率 |
+| `kvm_format` | 像素格式配置（`auto` / `yuyv` / `mjpg` …） |
 | `serial_acks` | 芯片正常应答帧数 |
 | `serial_device_errors` | 芯片返回错误码（0xE1–0xE6）的次数 |
 | `sock` | 实际 socket 路径 |
@@ -566,6 +582,38 @@ VC_HID_PREEMPT=0
 - 相对鼠标模式下，单次最多 ±480，并按 ±120 分帧。
 - **绝对模式下，调用 `wheel` 前至少先调用一次 `mouse_abs`**，否则内部没有“上一次绝对坐标”，会把滚轮帧发到 (0,0)，可能让指针跳到左上角。
 - 只滚轮、不移动的脚本，建议使用 `VC_KVM_MOUSE=relative`。
+
+### 6.13 `update_password`
+
+重新生成 KVM agent 的一次性密码。
+
+```json
+{"op":"update_password"}
+```
+
+返回新的 `state`，其中 `temporary_password` 已更新。不需要租约。
+
+### 6.14 `set_password`
+
+设置 KVM agent 的永久连接密码。
+
+```json
+{"op":"set_password","password":"my-secret"}
+```
+
+```json
+{"ok": true, "temporary_password": "...", "permanent_password_set": true, ...}
+```
+
+| 字段 | 必填 | 说明 |
+| --- | --- | --- |
+| `password` | 是 | 新永久密码，不能为空 |
+
+说明：
+
+- 永久密码只以哈希形式保存在 agent 自己的配置里，**不能通过 API 反显**；面板显示“Permanent: Set”，并可再次覆盖设置。
+- 设置成功后会把 `verification-method` 恢复为默认（一次性 + 永久都可用）。
+- 该命令不需要租约；socket 文件权限就是访问控制。
 
 ## 7. 键码与坐标参考
 

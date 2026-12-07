@@ -320,6 +320,27 @@ fn dispatch(op: &str, req: &Value, client: u64) -> String {
     match op {
         "ping" => json!({ "ok": true, "pong": true }).to_string(),
         "state" => state(),
+        "update_password" => {
+            hbb_common::password_security::update_temporary_password();
+            state()
+        }
+        "set_password" => {
+            let password = req.get("password").and_then(|v| v.as_str()).unwrap_or("");
+            if password.is_empty() {
+                return err("bad_password", "密码不能为空");
+            }
+            if hbb_common::config::Config::set_permanent_password(password) {
+                // 恢复默认（一次性 + 永久都可用），避免之前设置成仅永久密码后
+                // 面板上的一次性密码不可用。
+                hbb_common::config::Config::set_option(
+                    "verification-method".to_owned(),
+                    "".to_owned(),
+                );
+                state()
+            } else {
+                err("set_password_failed", "设置永久密码失败")
+            }
+        }
         "claim" => {
             let ttl = req
                 .get("ttl_ms")
@@ -558,6 +579,9 @@ fn state() -> String {
         "preempt": *PREEMPT,
         // 供普通 RustDesk 的 KVM 面板显示
         "device_id": crate::ipc::get_id(),
+        "temporary_password": hbb_common::password_security::temporary_password(),
+        "permanent_password_set": hbb_common::config::Config::has_permanent_password(),
+        "verification_method": hbb_common::config::Config::get_option("verification-method"),
         "kvm_device": std::env::var("VC_KVM_DEVICE").unwrap_or_default(),
         "kvm_width": std::env::var("VC_KVM_WIDTH").ok(),
         "kvm_height": std::env::var("VC_KVM_HEIGHT").ok(),
