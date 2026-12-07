@@ -1,17 +1,25 @@
-//! CH9329 串口 HID：KVM 模式下把远端键鼠注入被控机。
+//! CH9329 / CH9329F 串口 HID：KVM 模式下把远端键鼠注入被控机。
 //!
 //! 与 `input_service` 里的 enigo 注入互斥：`VC_KVM=1` 时鼠标/键盘事件全部走这里。
-//! 协议帧与被控机实测过的 video-console 实现一致（HEAD 0x57 0xAB、CMD 0x02 键盘、CMD 0x05 相对鼠标）。
+//! 协议帧与参考项目 video-console 一致（HEAD 0x57 0xAB、CMD 0x02 键盘、
+//! CMD 0x03 媒体键、CMD 0x04 绝对鼠标、CMD 0x05 相对鼠标）。
+//!
+//! CH9329F（GET_INFO 保留字节为 `0x46`）支持 921600bps。自动模式会先探活，
+//! 在低速下发现 CH9329F 时把波特率写进芯片并复位；普通 CH9329 仍按
+//! 9600/115200 等探测到的速率使用。
 
+use std::io::{ErrorKind, Read, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use hbb_common::lazy_static::lazy_static;
 use hbb_common::log;
 use hbb_common::message_proto::{ControlKey, KeyEvent, MouseEvent};
 use hbb_common::protobuf::EnumOrUnknown;
-use serialport::SerialPort;
+use serialport::{ClearBuffer, SerialPort};
 
 use crate::input::{
     MOUSE_TYPE_DOWN, MOUSE_TYPE_MASK, MOUSE_TYPE_MOVE, MOUSE_TYPE_MOVE_RELATIVE, MOUSE_TYPE_UP,
@@ -20,19 +28,140 @@ use crate::input::{
 
 const HEAD: [u8; 2] = [0x57, 0xAB];
 const ADDR: u8 = 0x00;
+const CMD_GET_INFO: u8 = 0x01;
 const CMD_KB_GENERAL: u8 = 0x02;
-const CMD_MS_REL: u8 = 0x05;
+const CMD_KB_MEDIA: u8 = 0x03;
 const CMD_MS_ABS: u8 = 0x04;
+const CMD_MS_REL: u8 = 0x05;
+const CMD_GET_PARA_CFG: u8 = 0x08;
+const CMD_SET_PARA_CFG: u8 = 0x09;
+const CMD_RESET: u8 = 0x0F;
 const ABS_MAX: f64 = 4095.0;
 
 const MAX_REL: i32 = 10000;
 const CHUNK: i32 = 120;
+
+/// CH9329F 的高速串口速率。普通 CH9329 最高 115200。
+const TARGET_BAUD: u32 = 921_600;
+const PROBE_TIMEOUT: Duration = Duration::from_millis(400);
+const IO_TIMEOUT: Duration = Duration::from_millis(20);
+/// 50 字节配置块中波特率字段的偏移（大端 u32）。
+const CONFIG_BAUD_OFFSET: usize = 3;
 
 #[derive(Clone, Debug)]
 struct SerialConfig {
     name: String,
     baud: u32,
     sensitivity: f64,
+    /// 名称是自动探测/回退得到的；设备路径变化时允许重新扫描
+    auto: bool,
+}
+
+/// GET_INFO 应答数据。CH9329F 的保留字节 `variant` 为 `0x46`（'F'）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// 版本号字节：0x30 表示 V1.0，0x31 表示 V1.1，依此类推
+    pub version: u8,
+    /// USB 枚举状态：1 表示 USB 端已连接被控机并识别成功
+    pub usb_enum: u8,
+    /// 键盘指示灯：bit0 NUM、bit1 CAPS、bit2 SCROLL
+    pub leds: u8,
+    /// GET_INFO 第 5 个数据字节（保留位）。CH9329F / V2.0 返回 0x46（'F'）
+    pub variant: u8,
+}
+
+impl DeviceInfo {
+    pub fn version_text(&self) -> String {
+        if (0x30..=0x39).contains(&self.version) {
+            format!("V1.{}", self.version - 0x30)
+        } else {
+            format!("V0x{:02X}", self.version)
+        }
+    }
+
+    pub fn usb_connected(&self) -> bool {
+        self.usb_enum == 0x01
+    }
+
+    pub fn is_ch9329f(&self) -> bool {
+        self.variant == 0x46
+    }
+
+    pub fn model_text(&self) -> &'static str {
+        if self.is_ch9329f() {
+            "CH9329F"
+        } else {
+            "CH9329"
+        }
+    }
+}
+
+/// 芯片应答帧
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Frame {
+    cmd: u8,
+    data: Vec<u8>,
+}
+
+impl Frame {
+    /// 正常应答：命令码 | 0x80，且状态字节为 0x00
+    fn is_ok(&self) -> bool {
+        self.cmd & 0x80 != 0 && self.cmd & 0x40 == 0 && self.data.first() == Some(&0x00)
+    }
+
+    /// 错误应答的命令码为 `原命令 | 0xC0`，数据首字节是错误码。
+    fn error_code(&self) -> Option<u8> {
+        if self.cmd & 0xC0 == 0xC0 {
+            self.data.first().copied()
+        } else {
+            None
+        }
+    }
+}
+
+/// 流式应答解析器：容忍脏数据，并按 HEAD/LEN/SUM 逐帧切分。
+#[derive(Default)]
+struct FrameParser {
+    buf: Vec<u8>,
+}
+
+impl FrameParser {
+    fn new() -> Self {
+        Self { buf: Vec::new() }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn next_frame(&mut self) -> Option<Frame> {
+        loop {
+            if self.buf.len() < 5 {
+                return None;
+            }
+            if self.buf[0] != HEAD[0] || self.buf[1] != HEAD[1] {
+                self.buf.remove(0);
+                continue;
+            }
+            let len = self.buf[4] as usize;
+            if len > 64 {
+                self.buf.remove(0);
+                continue;
+            }
+            let total = 5 + len + 1;
+            if self.buf.len() < total {
+                return None;
+            }
+            let frame: Vec<u8> = self.buf.drain(..total).collect();
+            if checksum(&frame[..total - 1]) != frame[total - 1] {
+                continue;
+            }
+            return Some(Frame {
+                cmd: frame[3],
+                data: frame[5..5 + len].to_vec(),
+            });
+        }
+    }
 }
 
 /// 串口写接口：生产实现写真实串口，测试实现把帧收进内存。
@@ -57,6 +186,9 @@ static MOUSE_FLUSHED: AtomicU64 = AtomicU64::new(0);
 static SERIAL_FRAMES: AtomicU64 = AtomicU64::new(0);
 static SERIAL_ERRORS: AtomicU64 = AtomicU64::new(0);
 static SERIAL_RECONNECTS: AtomicU64 = AtomicU64::new(0);
+/// 芯片正常应答 / 芯片返回错误码的计数
+static SERIAL_ACKS: AtomicU64 = AtomicU64::new(0);
+static SERIAL_DEVICE_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 lazy_static! {
     /// 待写出的鼠标移动：绝对坐标 latest-wins，相对位移累加。
@@ -122,10 +254,20 @@ fn build_frame(cmd: u8, data: &[u8]) -> Vec<u8> {
 
 pub struct Ch9329 {
     port: Option<Box<dyn FrameSink>>,
+    /// 读线程：只负责排空/解析芯片应答，避免高速模式下 ACK 堆积
+    reader: Option<(Arc<AtomicBool>, JoinHandle<()>)>,
+    /// 串口当前是否可用；读线程出错时置 false
+    alive: Arc<AtomicBool>,
+    /// 最近一次 GET_INFO 结果（普通 CH9329 或 CH9329F）
+    device_info: Option<DeviceInfo>,
+    /// 实际连接波特率
+    baud: u32,
     /// 当前按下的按键（HID usage，最多 6 个，协议限制）
     keys: [u8; 6],
     /// 修饰键位图（HID: Ctrl/Shift/Alt/Gui 左右共 8 位）
     modifiers: u8,
+    /// 多媒体键位图（CH9329 CMD 0x03 的 4 字节报文）
+    media: u8,
     /// 当前按下的鼠标按键（HID 鼠标位图：左 1 / 右 2 / 中 4）。
     /// 客户端的 DOWN/UP 事件里带的是“本次变化的键”，必须自己维护按下状态，
     /// 不能把 UP 事件里的位直接当按下状态发出去。
@@ -176,12 +318,24 @@ impl Default for Ch9329 {
     }
 }
 
+impl Drop for Ch9329 {
+    fn drop(&mut self) {
+        // 防止测试/临时实例被丢弃后读线程还持有串口克隆。
+        self.stop_reader();
+    }
+}
+
 impl Ch9329 {
     pub fn new() -> Self {
         Self {
             port: None,
+            reader: None,
+            alive: Arc::new(AtomicBool::new(true)),
+            device_info: None,
+            baud: 0,
             keys: [0; 6],
             modifiers: 0,
+            media: 0,
             buttons: 0,
             last_pos: None,
             sensitivity: 1.0,
@@ -200,64 +354,155 @@ impl Ch9329 {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.port.is_some()
+        self.port.is_some() && self.alive.load(Ordering::SeqCst)
     }
 
     pub fn connect(&mut self, name: &str, baud: u32, sensitivity: f64) -> bool {
         if self.is_connected() {
             return true;
         }
-        match serialport::new(name, baud)
-            .timeout(Duration::from_millis(20))
-            .open()
-        {
-            Ok(port) => {
-                self.port = Some(Box::new(SerialSink(port)));
-                self.sensitivity = if sensitivity > 0.05 { sensitivity } else { 1.0 };
-                self.acceleration = std::env::var("VC_KVM_ACCELERATION")
-                    .ok()
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(0.0)
-                    .clamp(0.0, 10.0);
-                self.auto_resolution =
-                    std::env::var("VC_KVM_AUTO_RESOLUTION").ok().as_deref() == Some("1");
-                self.width = std::env::var("VC_KVM_WIDTH")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(1920);
-                self.height = std::env::var("VC_KVM_HEIGHT")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(1080);
-                let mode = std::env::var("VC_KVM_MOUSE").unwrap_or_else(|_| "absolute".to_owned());
-                self.absolute = mode.trim().to_lowercase() != "relative";
-                // 上一次进程若被强杀，芯片里可能还留着按下的键/鼠标键；
-                // 打开串口后先发一帧全释放（相对位移 0，不会移动光标）。
-                self.send_keyboard();
-                self.send_mouse(0, 0, 0, 0);
-                if !self.is_connected() {
-                    log::error!("CH9329 {name}: initial release frame failed, will retry");
-                    return false;
-                }
-                log::info!(
-                    "CH9329 connected: {name} @{baud} sensitivity={} acceleration={} auto_resolution={} merge={}ms",
-                    self.sensitivity,
-                    self.acceleration,
-                    self.auto_resolution,
-                    *RELEASE_MERGE_MS
-                );
-                true
-            }
+        self.stop_reader();
+        self.port = None;
+        self.alive.store(true, Ordering::SeqCst);
+
+        let preferred = if baud == 0 { TARGET_BAUD } else { baud };
+        let auto = auto_baud();
+        let mut probed = match open_best(name, preferred, auto) {
+            Ok(p) => p,
             Err(e) => {
                 log::error!("CH9329 open {name} failed: {e}");
-                false
+                return false;
             }
+        };
+
+        // CH9329F 出厂默认 9600，支持 921600 高速串口。探测到 F 且当前速率
+        // 较低时，把持久化波特率写进芯片并复位，后续启动直接走高速。
+        if auto {
+            if let Some(info) = probed.info {
+                if info.is_ch9329f() && probed.baud < TARGET_BAUD {
+                    log::info!(
+                        "CH9329F detected on {name} at {}bps, upgrading to {TARGET_BAUD}bps",
+                        probed.baud
+                    );
+                    drop(probed.port);
+                    if let Err(e) = set_baud(name, probed.baud, TARGET_BAUD) {
+                        log::warn!("CH9329F baud upgrade failed, keep {}bps: {e}", probed.baud);
+                    }
+                    match open_best(name, TARGET_BAUD, true) {
+                        Ok(p) => probed = p,
+                        Err(e) => {
+                            log::error!("CH9329 reconnect after baud upgrade failed: {e}");
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.apply_config(sensitivity);
+        self.reset_input_state();
+        self.device_info = probed.info;
+        self.baud = probed.baud;
+
+        // 读线程拿一个串口克隆：只负责排空/解析芯片应答，不参与写。
+        let reader_port = match probed.port.try_clone() {
+            Ok(p) => Some(p),
+            Err(e) => {
+                log::warn!("CH9329 cannot clone serial port for reader: {e}");
+                None
+            }
+        };
+        self.port = Some(Box::new(SerialSink(probed.port)));
+        if let Some(port) = reader_port {
+            self.spawn_reader(port);
+        }
+        // 上一次进程若被强杀，芯片里可能还留着按下的键/鼠标键；
+        // 打开串口后先发一帧全释放（相对位移 0，不会移动光标）。
+        self.send_keyboard();
+        self.send_mouse(0, 0, 0, 0);
+        self.send_media();
+        if !self.is_connected() {
+            log::error!("CH9329 {name}: initial release frame failed, will retry");
+            self.stop_reader();
+            return false;
+        }
+        let info = probed.info;
+        log::info!(
+            "CH9329 connected: {name} @{}bps sensitivity={} acceleration={} auto_resolution={} merge={}ms model={} firmware={} usb_enum={}",
+            self.baud,
+            self.sensitivity,
+            self.acceleration,
+            self.auto_resolution,
+            *RELEASE_MERGE_MS,
+            info.map(|i| i.model_text()).unwrap_or("unknown"),
+            info.map(|i| i.version_text()).unwrap_or_else(|| "-".to_owned()),
+            info.map(|i| i.usb_enum).unwrap_or(0),
+        );
+        true
+    }
+
+    /// 应用静态配置并重置一次性的输入状态（重连时也要复位）。
+    fn apply_config(&mut self, sensitivity: f64) {
+        self.sensitivity = if sensitivity > 0.05 { sensitivity } else { 1.0 };
+        self.acceleration = std::env::var("VC_KVM_ACCELERATION")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0)
+            .clamp(0.0, 10.0);
+        self.auto_resolution = std::env::var("VC_KVM_AUTO_RESOLUTION").ok().as_deref() == Some("1");
+        self.width = std::env::var("VC_KVM_WIDTH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1920);
+        self.height = std::env::var("VC_KVM_HEIGHT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1080);
+        let mode = std::env::var("VC_KVM_MOUSE").unwrap_or_else(|_| "absolute".to_owned());
+        self.absolute = mode.trim().to_lowercase() != "relative";
+    }
+
+    fn reset_input_state(&mut self) {
+        self.keys = [0; 6];
+        self.modifiers = 0;
+        self.media = 0;
+        self.buttons = 0;
+        self.last_pos = None;
+        self.last_abs = None;
+        self.last_move_relative = true;
+        self.pending_release.clear();
+        self.down_at.clear();
+        self.sticky_modifier = None;
+        self.modifier_down = [None; 8];
+    }
+
+    fn spawn_reader(&mut self, port: Box<dyn SerialPort>) {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let alive = self.alive.clone();
+        match thread::Builder::new()
+            .name("ch9329-reader".into())
+            .spawn(move || reader_loop(port, stop_thread, alive))
+        {
+            Ok(handle) => self.reader = Some((stop, handle)),
+            Err(e) => log::warn!("CH9329 cannot start reader thread: {e}"),
+        }
+    }
+
+    fn stop_reader(&mut self) {
+        if let Some((stop, handle)) = self.reader.take() {
+            stop.store(true, Ordering::SeqCst);
+            let _ = handle.join();
         }
     }
 
     pub fn disconnect(&mut self) {
         self.release_all_reason("disconnect");
+        self.stop_reader();
         self.port = None;
+        self.alive.store(false, Ordering::SeqCst);
+        self.device_info = None;
+        self.baud = 0;
     }
 
     fn write(&mut self, frame: Vec<u8>) -> bool {
@@ -275,6 +520,7 @@ impl Ch9329 {
             *LAST_SERIAL_ERROR.lock().unwrap() = Some(e.to_string());
             // 写失败通常意味着 USB 串口被拔掉/复位；清空 port，交给重连线程。
             log::warn!("CH9329 write failed: {e}; marking disconnected");
+            self.alive.store(false, Ordering::SeqCst);
             self.port = None;
             false
         } else {
@@ -421,6 +667,36 @@ impl Ch9329 {
         }
     }
 
+    /// 多媒体键报文（CMD 0x03，4 字节：0x02 + 媒体键位图 + 0x00 + 0x00）。
+    /// 标准键盘报文里的 0x7F/0x80/0x81/0xB5..0xB7/0xCD 不会触发被控机的
+    /// 媒体键，必须走这条独立报文。
+    fn send_media(&mut self) {
+        let data = [0x02, self.media, 0x00, 0x00];
+        self.write(build_frame(CMD_KB_MEDIA, &data));
+    }
+
+    /// 多媒体键三态：按住/松开/客户端自动重复。
+    /// CH9329 的媒体键是独立位图，不能混进 6 键数组。
+    fn media_key(&mut self, bit: u8, down: bool, press: bool) {
+        if down {
+            if self.media & bit == 0 {
+                self.media |= bit;
+                self.send_media();
+            }
+        } else if press {
+            // 客户端自动重复：媒体键不重复触发；未按下时补一次点击。
+            if self.media & bit == 0 {
+                self.media |= bit;
+                self.send_media();
+                self.media &= !bit;
+                self.send_media();
+            }
+        } else if self.media & bit != 0 {
+            self.media &= !bit;
+            self.send_media();
+        }
+    }
+
     /// 键盘三态：`down` = 按下，`press` = 客户端自动重复（一次“点击”），其余 = 松开。
     ///
     /// 按住时直接把键放进报文，让被控机自己做自动重复。松开时：
@@ -428,6 +704,10 @@ impl Ch9329 {
     /// - 长按后的松开才进合并窗口，用来吸收 X11 自动重复的“松开+按下”对。
     /// 这样普通点按不会被 60ms 窗口推过被控机的重复延迟，长按又能保持连续。
     pub fn key(&mut self, usage: u8, down: bool, press: bool, modifiers: u8) {
+        if let Some(bit) = media_bit(usage) {
+            self.media_key(bit, down, press);
+            return;
+        }
         let seq = if debug_enabled() {
             DEBUG_SEQ.fetch_add(1, Ordering::Relaxed)
         } else {
@@ -656,11 +936,13 @@ impl Ch9329 {
         }
         self.keys = [0; 6];
         self.modifiers = 0;
+        self.media = 0;
         self.pending_release.clear();
         self.down_at.clear();
         self.sticky_modifier = None;
         self.modifier_down = [None; 8];
         self.send_keyboard();
+        self.send_media();
         // 鼠标按键也要显式抬起，否则断线时正在拖拽/按住的状态会留在被控机上
         if self.buttons != 0 {
             self.buttons = 0;
@@ -678,6 +960,21 @@ impl Ch9329 {
         self.modifiers
     }
 
+    /// 当前多媒体键位图
+    pub fn media(&self) -> u8 {
+        self.media
+    }
+
+    /// 最近一次 GET_INFO 结果（未探活时为 None）
+    pub fn device_info(&self) -> Option<DeviceInfo> {
+        self.device_info
+    }
+
+    /// 实际连接的波特率
+    pub fn baud(&self) -> u32 {
+        self.baud
+    }
+
     /// 直接设置修饰键位图并上报（跳过远程路径里的粘滞/点按逻辑）
     pub fn set_mods(&mut self, bits: u8) {
         if self.modifiers != bits {
@@ -689,6 +986,13 @@ impl Ch9329 {
     /// 立即松开某个键，不等合并窗口 —— 外部注入的“点按”用它，
     /// 否则每个字符都要多等一个合并窗口。
     pub fn release_now(&mut self, usage: u8) {
+        if let Some(bit) = media_bit(usage) {
+            if self.media & bit != 0 {
+                self.media &= !bit;
+                self.send_media();
+            }
+            return;
+        }
         self.pending_release.remove(&usage);
         self.down_at.remove(&usage);
         let mut changed = false;
@@ -751,33 +1055,139 @@ fn start_flusher() {
     });
 }
 
+/// 是否允许自动探测波特率，并在探测到 CH9329F 时提速到 921600。
+/// `VC_KVM_AUTO_BAUD=0` 可关闭（此时严格使用 `VC_KVM_BAUD`）。
+fn auto_baud() -> bool {
+    std::env::var("VC_KVM_AUTO_BAUD")
+        .map(|v| v.trim() != "0")
+        .unwrap_or(true)
+}
+
+/// 自动扫描 USB 串口，优先选择 WCH/CH34x/CH9329 之类的设备。
+fn find_ch9329_port() -> Option<String> {
+    let ports = serialport::available_ports().ok()?;
+    let mut best: Option<(u8, String)> = None;
+    let mut fallback: Option<String> = None;
+    for p in ports {
+        let name = p.port_name;
+        if fallback.is_none() && (name.contains("ttyACM") || name.contains("ttyUSB")) {
+            fallback = Some(name.clone());
+        }
+        let score = match &p.port_type {
+            serialport::SerialPortType::UsbPort(info) => {
+                let text = format!(
+                    "{} {}",
+                    info.product.as_deref().unwrap_or(""),
+                    info.manufacturer.as_deref().unwrap_or("")
+                )
+                .to_lowercase();
+                if text.contains("ch9329")
+                    || text.contains("wch")
+                    || text.contains("ch34")
+                    || text.contains("ch910")
+                {
+                    4
+                } else if matches!(info.vid, 0x1A86 | 0x10C4 | 0x0403) {
+                    3
+                } else {
+                    1
+                }
+            }
+            _ => 0,
+        };
+        if score > 0 && best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+            best = Some((score, name));
+        }
+    }
+    best.map(|(_, name)| name).or(fallback)
+}
+
+/// 解析实际要用的串口名：配置路径存在就优先用；不存在则自动扫描。
+/// 返回 `(name, auto)`，`auto` 表示路径允许在重连时重新扫描。
+fn resolve_serial_name(configured: &str, log_missing: bool) -> (String, bool) {
+    let configured = configured.trim();
+    if !configured.is_empty() && Path::new(configured).exists() {
+        // by-id 路径是稳定的；直接写 ttyACM0/ttyUSB0 时设备重插后节点可能变化。
+        let auto = configured.contains("/ttyACM") || configured.contains("/ttyUSB");
+        return (configured.to_owned(), auto);
+    }
+    if !configured.is_empty() && log_missing {
+        log::warn!("KVM: configured serial {configured} not found, trying auto-detect");
+    }
+    match find_ch9329_port() {
+        Some(found) => {
+            if !configured.is_empty() {
+                log::info!(
+                    "KVM: auto-detected CH9329 serial {found} (configured {configured} missing)"
+                );
+            } else {
+                log::info!("KVM: auto-detected CH9329 serial {found}");
+            }
+            (found, true)
+        }
+        None => (configured.to_owned(), true),
+    }
+}
+
 /// 串口断开/启动时未插入时的后台重连。
 fn start_reconnect_loop() {
     std::thread::spawn(|| {
-        let mut next_log = std::time::Instant::now();
+        let mut next_log = Instant::now();
         loop {
-            std::thread::sleep(Duration::from_secs(2));
-            let cfg = SERIAL_CFG.lock().unwrap().clone();
-            let Some(cfg) = cfg else {
-                continue;
+            thread::sleep(Duration::from_secs(2));
+            let mut cfg = match SERIAL_CFG.lock().unwrap().clone() {
+                Some(cfg) => cfg,
+                None => continue,
             };
+            // 配置的 by-id 路径可能随硬件更换而消失，自动模式下重新扫描。
+            if cfg.name.is_empty() || (cfg.auto && !Path::new(&cfg.name).exists()) {
+                let (name, auto) = resolve_serial_name(&cfg.name, false);
+                if name != cfg.name || auto != cfg.auto {
+                    cfg.name = name;
+                    cfg.auto = auto;
+                    *SERIAL_CFG.lock().unwrap() = Some(cfg.clone());
+                }
+            }
+            if cfg.name.is_empty() {
+                continue;
+            }
             let mut ch = CH9329.lock().unwrap();
             if ch.is_connected() {
                 continue;
             }
+            let attempt_name = cfg.name.clone();
             let ok = ch.connect(&cfg.name, cfg.baud, cfg.sensitivity);
+            drop(ch);
             if ok {
                 SERIAL_RECONNECTS.fetch_add(1, Ordering::Relaxed);
-            }
-            if !ok && std::time::Instant::now() >= next_log {
-                log::warn!("CH9329 {} still unavailable; retrying every 2s", cfg.name);
-                next_log = std::time::Instant::now() + Duration::from_secs(30);
+                next_log = Instant::now();
+                log::info!("CH9329 {} reconnected", cfg.name);
+            } else {
+                if cfg.auto {
+                    // 下一次循环重新扫描，适配设备节点变化。
+                    cfg.name.clear();
+                    *SERIAL_CFG.lock().unwrap() = Some(cfg.clone());
+                }
+                if Instant::now() >= next_log {
+                    log::warn!(
+                        "CH9329 {} still unavailable; retrying every 2s",
+                        if attempt_name.is_empty() {
+                            "(auto)"
+                        } else {
+                            &attempt_name
+                        }
+                    );
+                    next_log = Instant::now() + Duration::from_secs(30);
+                }
             }
         }
     });
 }
 
-/// 启动时按 KVM 配置连接串口（`VC_KVM_SERIAL` / `VC_KVM_BAUD`）
+/// 启动时按 KVM 配置连接串口（`VC_KVM_SERIAL` / `VC_KVM_BAUD`）。
+///
+/// CH9329F 的默认路径是 `/dev/ttyACM*`、出厂 9600，实测建议 921600；
+/// 配置路径不存在或没配置时会自动扫描，并由 `connect()` 自动探测波特率。
 pub fn init_from_env() {
     if !crate::common::kvm_mode() {
         return;
@@ -785,15 +1195,12 @@ pub fn init_from_env() {
     // 即使串口没打开也要起接口：脚本能通过它查到状态。
     start_hid_api();
     start_flusher();
-    let name = std::env::var("VC_KVM_SERIAL").unwrap_or_default();
-    if name.trim().is_empty() {
-        log::warn!("KVM: no kvm-serial configured, CH9329 disabled");
-        return;
-    }
+    let configured = std::env::var("VC_KVM_SERIAL").unwrap_or_default();
+    let (name, auto) = resolve_serial_name(&configured, true);
     let baud = std::env::var("VC_KVM_BAUD")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(115200);
+        .unwrap_or(TARGET_BAUD);
     let sensitivity = std::env::var("VC_KVM_SENSITIVITY")
         .ok()
         .and_then(|v| v.parse::<f64>().ok())
@@ -802,20 +1209,404 @@ pub fn init_from_env() {
         name: name.trim().to_owned(),
         baud,
         sensitivity,
+        auto,
     };
     *SERIAL_CFG.lock().unwrap() = Some(cfg.clone());
-    let connected = CH9329
-        .lock()
-        .unwrap()
-        .connect(&cfg.name, cfg.baud, cfg.sensitivity);
-    if !connected {
-        log::warn!(
-            "CH9329 {} not ready at startup; background reconnect enabled",
-            cfg.name
-        );
+    if cfg.name.is_empty() {
+        log::warn!("KVM: no CH9329 serial found; background scan every 2s");
+    } else {
+        let connected = CH9329
+            .lock()
+            .unwrap()
+            .connect(&cfg.name, cfg.baud, cfg.sensitivity);
+        if !connected {
+            log::warn!(
+                "CH9329 {} not ready at startup; background reconnect enabled",
+                cfg.name
+            );
+        }
     }
     start_reconnect_loop();
 }
+
+// ─── 串口探测 / 波特率 / 芯片配置 ───────────────────
+
+struct ProbedPort {
+    port: Box<dyn SerialPort>,
+    info: Option<DeviceInfo>,
+    baud: u32,
+}
+
+fn serial_candidates(preferred: u32) -> Vec<u32> {
+    let mut v = vec![preferred];
+    for baud in [TARGET_BAUD, 115_200, 57_600, 9_600] {
+        if !v.contains(&baud) {
+            v.push(baud);
+        }
+    }
+    v
+}
+
+fn open_port(name: &str, baud: u32) -> Result<Box<dyn SerialPort>, String> {
+    serialport::new(name, baud)
+        .timeout(PROBE_TIMEOUT)
+        .open()
+        .map_err(|e| format!("{baud}bps: {e}"))
+}
+
+/// 打开串口并探活。自动模式下按 `preferred` → 921600 → 115200 → 57600 → 9600
+/// 依次尝试；全部失败时保留旧行为，按 `preferred` 打开不做探活（兼容不响应
+/// GET_INFO 的老固件/克隆芯片）。
+fn open_best(name: &str, preferred: u32, auto: bool) -> Result<ProbedPort, String> {
+    if !auto {
+        let mut port = open_port(name, preferred)?;
+        let _ = port.set_timeout(IO_TIMEOUT);
+        return Ok(ProbedPort {
+            port,
+            info: None,
+            baud: preferred,
+        });
+    }
+
+    let mut errors = Vec::new();
+    for (attempt, baud) in serial_candidates(preferred).into_iter().enumerate() {
+        if attempt > 0 {
+            // 失败的 open 之后给 USB 串口驱动一点时间恢复
+            thread::sleep(Duration::from_millis(120));
+        }
+        match open_port(name, baud) {
+            Ok(mut port) => match probe(&mut *port) {
+                Ok(info) => {
+                    if let Err(e) = port.set_timeout(IO_TIMEOUT) {
+                        log::warn!("CH9329 set read timeout failed: {e}");
+                    }
+                    return Ok(ProbedPort {
+                        port,
+                        info: Some(info),
+                        baud,
+                    });
+                }
+                Err(e) => errors.push(format!("{baud}bps: {e}")),
+            },
+            Err(e) => errors.push(e),
+        }
+    }
+
+    match open_port(name, preferred) {
+        Ok(mut port) => {
+            log::warn!(
+                "CH9329 {} did not answer GET_INFO at any baud; using {}bps without probe",
+                name,
+                preferred
+            );
+            let _ = port.set_timeout(IO_TIMEOUT);
+            Ok(ProbedPort {
+                port,
+                info: None,
+                baud: preferred,
+            })
+        }
+        Err(e) => Err(format!(
+            "{} (tried {}): {}",
+            e,
+            serial_candidates(preferred)
+                .iter()
+                .map(|b| b.to_string())
+                .collect::<Vec<_>>()
+                .join("/"),
+            errors.join("; ")
+        )),
+    }
+}
+
+/// 同步探活：发送 GET_INFO 并等待应答。
+fn probe(port: &mut dyn SerialPort) -> Result<DeviceInfo, String> {
+    let frame = build_frame(CMD_GET_INFO, &[]);
+    let mut last_err = String::from("无应答");
+    for attempt in 0..3 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(80));
+        }
+        let _ = port.clear(ClearBuffer::Input);
+        port.write_all(&frame)
+            .map_err(|e| format!("GET_INFO 写入失败: {e}"))?;
+        let _ = port.flush();
+
+        let deadline = Instant::now() + PROBE_TIMEOUT;
+        let mut parser = FrameParser::new();
+        let mut buf = [0u8; 64];
+        while Instant::now() < deadline {
+            match port.read(&mut buf) {
+                Ok(0) => {}
+                Ok(n) => {
+                    parser.push(&buf[..n]);
+                    while let Some(f) = parser.next_frame() {
+                        if f.cmd == CMD_GET_INFO | 0x80 && f.data.len() >= 3 {
+                            return Ok(DeviceInfo {
+                                version: f.data[0],
+                                usb_enum: f.data[1],
+                                leds: f.data[2],
+                                variant: f.data.get(4).copied().unwrap_or(0),
+                            });
+                        }
+                        if let Some(code) = f.error_code() {
+                            last_err = format!("芯片返回错误状态 0x{code:02X}");
+                        }
+                    }
+                }
+                Err(ref e) if e.kind() == ErrorKind::TimedOut => break,
+                Err(e) => {
+                    last_err = format!("探活读取失败: {e}");
+                    break;
+                }
+            }
+        }
+    }
+    Err(format!(
+        "未响应 GET_INFO（{last_err}）；检查串口节点、波特率和协议传输模式"
+    ))
+}
+
+/// 同步收一帧命令的应答（用于读/写芯片配置）。
+fn request_sync(
+    port: &mut dyn SerialPort,
+    cmd: u8,
+    data: &[u8],
+    timeout: Duration,
+) -> Result<Vec<Frame>, String> {
+    if data.len() > 64 {
+        return Err(format!("CH9329 数据长度超限: {} > 64", data.len()));
+    }
+    let frame = build_frame(cmd, data);
+    let _ = port.clear(ClearBuffer::Input);
+    port.write_all(&frame)
+        .map_err(|e| format!("写入失败: {e}"))?;
+    let mut parser = FrameParser::new();
+    let mut buf = [0u8; 128];
+    let mut frames = Vec::new();
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match port.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => {
+                parser.push(&buf[..n]);
+                while let Some(f) = parser.next_frame() {
+                    let is_response = f.cmd == (cmd | 0x80) || f.cmd == (cmd | 0xC0);
+                    frames.push(f);
+                    if is_response {
+                        return Ok(frames);
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == ErrorKind::TimedOut => {}
+            Err(e) => return Err(format!("读取失败: {e}")),
+        }
+    }
+    Ok(frames)
+}
+
+/// 读取参数配置（CMD_GET_PARA_CFG），兼容 CH9329F 的应答长度问题。
+///
+/// 普通 CH9329 返回 50 字节数据；CH9329F（V2.0）实际返回 65 字节数据
+///（前 50 字节是标准字段），但 LEN 仍写 50，校验和位于第 71 字节。
+fn read_config_sync(port: &mut dyn SerialPort, timeout: Duration) -> Result<Vec<u8>, String> {
+    let frame = build_frame(CMD_GET_PARA_CFG, &[]);
+    let _ = port.clear(ClearBuffer::Input);
+    port.write_all(&frame)
+        .map_err(|e| format!("读取配置写入失败: {e}"))?;
+    let mut buf = Vec::new();
+    let mut read_buf = [0u8; 128];
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match port.read(&mut read_buf) {
+            Ok(0) => {}
+            Ok(n) => {
+                buf.extend_from_slice(&read_buf[..n]);
+                if let Some(cfg) = extract_config(&buf) {
+                    return Ok(cfg);
+                }
+            }
+            Err(ref e) if e.kind() == ErrorKind::TimedOut => {}
+            Err(e) => return Err(format!("读取配置失败: {e}")),
+        }
+    }
+    Err("读取芯片配置超时（无有效应答）".to_owned())
+}
+
+/// 在接收缓冲里找 0x88 配置应答，兼容 LEN=50 但实际 65 字节数据的固件。
+fn extract_config(buf: &[u8]) -> Option<Vec<u8>> {
+    let mut i = 0;
+    while i + 5 <= buf.len() {
+        if buf[i] != HEAD[0]
+            || buf[i + 1] != HEAD[1]
+            || buf[i + 3] != CMD_GET_PARA_CFG | 0x80
+        {
+            i += 1;
+            continue;
+        }
+        let len = buf[i + 4] as usize;
+        if len < 50 {
+            i += 1;
+            continue;
+        }
+        let std_total = 5 + len + 1;
+        if buf.len() >= i + std_total
+            && checksum(&buf[i..i + std_total - 1]) == buf[i + std_total - 1]
+        {
+            return Some(buf[i + 5..i + std_total - 1].to_vec());
+        }
+        // CH9329F：LEN 仍为 50，实际 65 字节数据 + 校验和
+        let ext_len = 65usize;
+        let ext_total = 5 + ext_len + 1;
+        if len == 50
+            && buf.len() >= i + ext_total
+            && checksum(&buf[i..i + ext_total - 1]) == buf[i + ext_total - 1]
+        {
+            return Some(buf[i + 5..i + ext_total - 1].to_vec());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 复制一份 50 字节配置并写入新的波特率（大端 u32）。
+fn config_with_baud(config: &[u8], baud: u32) -> Result<Vec<u8>, String> {
+    if config.len() < 50 {
+        return Err(format!("CH9329 配置长度异常: {} < 50", config.len()));
+    }
+    let mut out = config[..50].to_vec();
+    out[CONFIG_BAUD_OFFSET..CONFIG_BAUD_OFFSET + 4].copy_from_slice(&baud.to_be_bytes());
+    Ok(out)
+}
+
+/// 写入 50 字节参数配置（CMD_SET_PARA_CFG）。
+fn write_config_sync(
+    port: &mut dyn SerialPort,
+    config: &[u8],
+    timeout: Duration,
+) -> Result<(), String> {
+    if config.len() < 50 {
+        return Err(format!("CH9329 配置长度异常: {} < 50", config.len()));
+    }
+    let frames = request_sync(port, CMD_SET_PARA_CFG, &config[..50], timeout)?;
+    match frames.iter().find(|f| {
+        f.cmd == CMD_SET_PARA_CFG | 0x80 || f.cmd == CMD_SET_PARA_CFG | 0xC0
+    }) {
+        Some(frame) if frame.is_ok() => Ok(()),
+        Some(frame) => Err(format!(
+            "CH9329 写入配置失败，状态 0x{:02X}",
+            frame.data.first().copied().unwrap_or(0)
+        )),
+        None => Err("CH9329 写入配置无应答".to_owned()),
+    }
+}
+
+fn reset_sync(port: &mut dyn SerialPort) {
+    let _ = port.write_all(&build_frame(CMD_RESET, &[]));
+    let _ = port.flush();
+    thread::sleep(Duration::from_millis(100));
+}
+
+fn probe_baud(name: &str, baud: u32) -> Result<DeviceInfo, String> {
+    let mut port = open_port(name, baud)?;
+    probe(&mut *port)
+}
+
+/// 把 CH9329F 的持久化波特率改为 `target_baud` 并复位芯片。
+///
+/// 配置写入芯片 flash，复位后生效。失败时会尝试把旧波特率写回去，避免芯片
+/// 停在一个主机/线材不支持的速率上。只有 CH9329F 支持 921600 以上的速率。
+fn set_baud(name: &str, current_baud: u32, target_baud: u32) -> Result<(), String> {
+    if current_baud == target_baud {
+        return Ok(());
+    }
+    let mut port = open_port(name, current_baud)?;
+    let info = probe(&mut *port)?;
+    if !info.is_ch9329f() {
+        return Err("只有 CH9329F 支持 921600bps 高速串口，普通 CH9329 最高 115200bps"
+            .to_owned());
+    }
+
+    let config = read_config_sync(&mut *port, Duration::from_millis(800))?;
+    let config = config[..50.min(config.len())].to_vec();
+    if config.len() < 50 {
+        return Err("CH9329 配置读取不完整".to_owned());
+    }
+    let old_baud = u32::from_be_bytes([
+        config[CONFIG_BAUD_OFFSET],
+        config[CONFIG_BAUD_OFFSET + 1],
+        config[CONFIG_BAUD_OFFSET + 2],
+        config[CONFIG_BAUD_OFFSET + 3],
+    ]);
+    if old_baud != current_baud {
+        log::warn!(
+            "CH9329 配置中的波特率 {old_baud} 与当前连接 {current_baud} 不一致，按当前连接速率升级"
+        );
+    }
+
+    let target_config = config_with_baud(&config, target_baud)?;
+    write_config_sync(&mut *port, &target_config, Duration::from_millis(800))?;
+    reset_sync(&mut *port);
+    drop(port);
+    thread::sleep(Duration::from_millis(800));
+
+    if probe_baud(name, target_baud).is_ok() {
+        log::info!("CH9329 波特率已提升: {current_baud} -> {target_baud}");
+        return Ok(());
+    }
+
+    log::warn!("CH9329 在 {target_baud}bps 无应答，尝试恢复到 {current_baud}bps");
+    if let Ok(mut port) = open_port(name, current_baud) {
+        if let Ok(config) = read_config_sync(&mut *port, Duration::from_millis(800)) {
+            if let Ok(config) = config_with_baud(&config, current_baud) {
+                let _ = write_config_sync(&mut *port, &config, Duration::from_millis(800));
+                reset_sync(&mut *port);
+            }
+        }
+    }
+    thread::sleep(Duration::from_millis(800));
+    Err(format!(
+        "CH9329 提速失败：{target_baud}bps 无应答（已尝试恢复 {current_baud}bps）。必要时给芯片断电重启"
+    ))
+}
+
+/// 读线程：排空芯片应答，避免高速模式下 ACK 堆积，并记录错误码。
+fn reader_loop(mut port: Box<dyn SerialPort>, stop: Arc<AtomicBool>, alive: Arc<AtomicBool>) {
+    let mut parser = FrameParser::new();
+    let mut buf = [0u8; 256];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match port.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => {
+                parser.push(&buf[..n]);
+                while let Some(frame) = parser.next_frame() {
+                    if let Some(code) = frame.error_code() {
+                        SERIAL_DEVICE_ERRORS.fetch_add(1, Ordering::Relaxed);
+                        log::warn!(
+                            "CH9329 command 0x{:02X} failed: 0x{:02X}",
+                            frame.cmd & 0x3F,
+                            code
+                        );
+                    } else if frame.cmd & 0x80 != 0 {
+                        SERIAL_ACKS.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == ErrorKind::TimedOut => {}
+            Err(e) => {
+                SERIAL_ERRORS.fetch_add(1, Ordering::Relaxed);
+                *LAST_SERIAL_ERROR.lock().unwrap() = Some(e.to_string());
+                log::warn!("CH9329 read failed: {e}; marking disconnected");
+                alive.store(false, Ordering::SeqCst);
+                break;
+            }
+        }
+    }
+}
+
 
 /// X11 keycode（evdev + 8）→ 动作
 enum KeyAction {
@@ -1078,6 +1869,21 @@ fn control_key_usage(key: ControlKey) -> Option<u8> {
     })
 }
 
+/// CH9329 多媒体键位图（CMD 0x03 第 2 字节）。
+/// 这些 HID usage 不能放进普通键盘报文，必须走独立媒体报文。
+fn media_bit(usage: u8) -> Option<u8> {
+    Some(match usage {
+        0x7F => 0x04, // VolumeMute
+        0x80 => 0x01, // VolumeUp
+        0x81 => 0x02, // VolumeDown
+        0xCD => 0x08, // PlayPause
+        0xB5 => 0x10, // NextSong
+        0xB6 => 0x20, // PreviousSong
+        0xB7 => 0x40, // Stop
+        _ => return None,
+    })
+}
+
 /// 可打印 ASCII → (HID usage, 是否需要 Shift)
 pub(crate) fn ascii_usage(ch: char) -> Option<(u8, bool)> {
     let (usage, shift) = match ch {
@@ -1268,11 +2074,13 @@ pub fn mouse_stats() -> (u64, u64) {
     )
 }
 
-pub fn serial_stats() -> (u64, u64, u64, Option<String>) {
+pub fn serial_stats() -> (u64, u64, u64, u64, u64, Option<String>) {
     (
         SERIAL_FRAMES.load(Ordering::Relaxed),
         SERIAL_ERRORS.load(Ordering::Relaxed),
         SERIAL_RECONNECTS.load(Ordering::Relaxed),
+        SERIAL_ACKS.load(Ordering::Relaxed),
+        SERIAL_DEVICE_ERRORS.load(Ordering::Relaxed),
         LAST_SERIAL_ERROR.lock().unwrap().clone(),
     )
 }
@@ -1761,5 +2569,201 @@ mod tests {
         ));
         let (_, pending) = slot.as_ref().unwrap();
         assert_eq!((pending.x, pending.y), (1, 1));
+    }
+
+    #[test]
+    fn media_keys_use_dedicated_report() {
+        let (mut ch, frames) = mock();
+        ch.key(0x80, true, false, 0); // VolumeUp down
+        {
+            let frames = frames.lock().unwrap();
+            assert_eq!(frames.len(), 1);
+            let frame = &frames[0];
+            assert_eq!(frame[3], CMD_KB_MEDIA);
+            assert_eq!(frame[4], 4, "media data length");
+            assert_eq!(&frame[5..9], &[0x02, 0x01, 0x00, 0x00]);
+            let sum = frame[..9].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+            assert_eq!(frame[9], sum, "checksum");
+        }
+        assert!(ch.keys.iter().all(|k| *k == 0), "媒体键不能进 6 键数组");
+        assert_eq!(ch.media, 0x01);
+
+        ch.key(0x80, false, false, 0); // VolumeUp up
+        {
+            let frames = frames.lock().unwrap();
+            assert_eq!(frames.len(), 2);
+            assert_eq!(&frames[1][5..9], &[0x02, 0x00, 0x00, 0x00]);
+        }
+        assert_eq!(ch.media, 0);
+    }
+
+    #[test]
+    fn media_key_press_and_release_now() {
+        let (mut ch, frames) = mock();
+        ch.key(0x7F, true, false, 0); // Mute down
+        ch.release_now(0x7F);
+        let frames = frames.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(&frames[0][5..9], &[0x02, 0x04, 0x00, 0x00]);
+        assert_eq!(&frames[1][5..9], &[0x02, 0x00, 0x00, 0x00]);
+        assert_eq!(ch.media, 0);
+    }
+
+    #[test]
+    fn release_all_clears_media() {
+        let (mut ch, frames) = mock();
+        ch.key(0xCD, true, false, 0); // PlayPause down
+        assert_eq!(ch.media, 0x08);
+        ch.release_all_reason("test");
+        assert_eq!(ch.media, 0);
+        let frames = frames.lock().unwrap();
+        assert!(
+            frames.iter().any(|f| f[3] == CMD_KB_MEDIA
+                && f[5..9] == [0x02, 0x00, 0x00, 0x00]),
+            "release_all 必须补发媒体键释放帧"
+        );
+    }
+
+    #[test]
+    fn frame_parser_resyncs_and_validates_checksum() {
+        let mut parser = FrameParser::new();
+        let mut bytes = vec![0x00, 0x57];
+        bytes.extend_from_slice(&build_frame(CMD_GET_INFO, &[]));
+        bytes.extend_from_slice(&build_frame(CMD_KB_GENERAL | 0x80, &[0x00]));
+        parser.push(&bytes);
+
+        let f1 = parser.next_frame().unwrap();
+        assert_eq!(f1.cmd, CMD_GET_INFO);
+        assert!(f1.data.is_empty());
+
+        let f2 = parser.next_frame().unwrap();
+        assert_eq!(f2.cmd, 0x82);
+        assert!(f2.is_ok());
+
+        assert!(parser.next_frame().is_none());
+
+        // 校验和错误的帧应被丢弃
+        let mut bad = build_frame(CMD_GET_INFO | 0x80, &[0x30, 0x01, 0x00]);
+        let last = bad.len() - 1;
+        bad[last] = bad[last].wrapping_add(1);
+        parser.push(&bad);
+        assert!(parser.next_frame().is_none());
+    }
+
+    #[test]
+    fn device_info_identifies_ch9329f() {
+        let f = DeviceInfo {
+            version: 0x30,
+            usb_enum: 1,
+            leds: 0,
+            variant: 0x46,
+        };
+        assert!(f.is_ch9329f());
+        assert!(f.usb_connected());
+        assert_eq!(f.model_text(), "CH9329F");
+        assert_eq!(f.version_text(), "V1.0");
+
+        let plain = DeviceInfo {
+            version: 0x38,
+            ..Default::default()
+        };
+        assert!(!plain.is_ch9329f());
+        assert_eq!(plain.model_text(), "CH9329");
+        assert_eq!(plain.version_text(), "V1.8");
+    }
+
+    #[test]
+    fn extract_config_standard_and_extended() {
+        let std_data: Vec<u8> = (0..50).map(|i| i as u8).collect();
+        let std_frame = build_frame(CMD_GET_PARA_CFG | 0x80, &std_data);
+        assert_eq!(extract_config(&std_frame), Some(std_data));
+
+        // CH9329F：65 字节数据，但 LEN 仍为 50，校验和覆盖全部 65 字节
+        let ext_data: Vec<u8> = (0..65).map(|i| (i * 3) as u8).collect();
+        let mut ext_frame = vec![0x57, 0xAB, 0x00, CMD_GET_PARA_CFG | 0x80, 50];
+        ext_frame.extend_from_slice(&ext_data);
+        let sum = checksum(&ext_frame);
+        ext_frame.push(sum);
+        assert_eq!(extract_config(&ext_frame), Some(ext_data));
+
+        assert_eq!(extract_config(&ext_frame[..60]), None);
+    }
+
+    #[test]
+    fn config_with_baud_uses_big_endian() {
+        let config = vec![0u8; 50];
+        let out = config_with_baud(&config, 921_600).unwrap();
+        assert_eq!(out.len(), 50);
+        assert_eq!(&out[3..7], &[0x00, 0x0E, 0x10, 0x00]);
+        let out = config_with_baud(&config, 115_200).unwrap();
+        assert_eq!(&out[3..7], &[0x00, 0x01, 0xC2, 0x00]);
+        let out = config_with_baud(&config, 9_600).unwrap();
+        assert_eq!(&out[3..7], &[0x00, 0x00, 0x25, 0x80]);
+        assert!(config_with_baud(&[0u8; 49], 921_600).is_err());
+    }
+
+    #[test]
+    fn serial_candidates_try_preferred_then_fast_path() {
+        let v = serial_candidates(115_200);
+        assert_eq!(v[0], 115_200);
+        assert!(v.contains(&TARGET_BAUD));
+        assert!(v.contains(&9_600));
+        // 不重复
+        let mut sorted = v.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert_eq!(sorted.len(), v.len());
+    }
+
+    /// 真机探活：`VC_KVM_TEST_SERIAL=/dev/ttyACM0` 手动运行。
+    #[test]
+    #[ignore = "needs real CH9329F hardware"]
+    fn hw_probe_ch9329f() {
+        let Ok(port) = std::env::var("VC_KVM_TEST_SERIAL") else {
+            return;
+        };
+        let baud = std::env::var("VC_KVM_TEST_BAUD")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(TARGET_BAUD);
+        let info = probe_baud(port.trim(), baud).expect("probe CH9329F");
+        assert!(info.is_ch9329f(), "GET_INFO variant={:02x}", info.variant);
+        assert_eq!(info.model_text(), "CH9329F");
+    }
+
+    /// 模拟服务配置里残留的旧 by-id 路径，验证会自动找到 CH9329F。
+    #[test]
+    #[ignore = "needs real CH9329F hardware"]
+    fn hw_resolve_stale_serial_path() {
+        let (name, auto) = resolve_serial_name(
+            "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0",
+            true,
+        );
+        assert!(auto, "stale path should trigger auto-detect");
+        assert!(Path::new(&name).exists(), "auto-detected path {name} missing");
+        assert!(probe_baud(&name, TARGET_BAUD).is_ok());
+    }
+
+    /// 真机完整连接：走 `connect()` 的探活 + 读线程 + 初始释放。
+    #[test]
+    #[ignore = "needs real CH9329F hardware"]
+    fn hw_connect_ch9329f() {
+        let Ok(port) = std::env::var("VC_KVM_TEST_SERIAL") else {
+            return;
+        };
+        let mut ch = Ch9329::new();
+        // 模拟旧配置：路径/速率都不对，自动探测应回退到 921600 并识别 CH9329F
+        assert!(ch.connect(port.trim(), 115_200, 1.0), "connect failed");
+        assert!(ch.is_connected());
+        assert_eq!(ch.baud(), TARGET_BAUD);
+        assert!(ch.device_info().expect("device info").is_ch9329f());
+        std::thread::sleep(Duration::from_millis(200));
+        let (frames, errors, _, acks, device_errors, last) = serial_stats();
+        assert!(frames >= 3, "initial release frames not sent: {frames}");
+        assert_eq!(errors, 0, "serial errors: {last:?}");
+        assert!(acks > 0, "reader did not drain any ACK");
+        assert_eq!(device_errors, 0, "chip rejected a command");
+        ch.disconnect();
+        assert!(!ch.is_connected());
     }
 }
