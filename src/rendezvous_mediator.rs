@@ -646,9 +646,11 @@ impl RendezvousMediator {
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
         };
+        let ws = hbb_common::websocket::check_ws(&host).starts_with("ws");
         let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
         let mut last_register_sent: Option<Instant> = None;
         let mut last_recv_msg = Instant::now();
+        let mut last_keepalive = Instant::now();
         // we won't support connecting to multiple rendzvous servers any more, so we can use a global variable here.
         Config::set_host_key_confirmed(&rz.host_prefix, false);
         loop {
@@ -684,6 +686,19 @@ impl RendezvousMediator {
                         !Config::get_host_key_confirmed(&rz.host_prefix)) &&
                         last_register_sent.map(|x| x.elapsed().as_millis() as i64).unwrap_or(REG_INTERVAL) >= REG_INTERVAL {
                         rz.register_pk(Sink::Stream(&mut conn)).await?;
+                        last_register_sent = Some(Instant::now());
+                    }
+                    // WebSocket servers close idle connections (hbbs uses a 30s read
+                    // timeout). RegisterPeer is accepted without closing the socket and
+                    // keeps the server's read timer alive.
+                    if ws
+                        && Config::get_key_confirmed()
+                        && Config::get_host_key_confirmed(&rz.host_prefix)
+                        && last_keepalive.elapsed().as_secs() >= 15
+                    {
+                        rz.register_peer(Sink::Stream(&mut conn)).await?;
+                        last_keepalive = Instant::now();
+                        // The RegisterPeer response updates latency from this timestamp.
                         last_register_sent = Some(Instant::now());
                     }
                 }
