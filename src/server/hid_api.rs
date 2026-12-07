@@ -504,10 +504,12 @@ fn require_lease(client: u64) -> Result<(), String> {
 }
 
 fn state() -> String {
-    let (connected, mods, keys, buttons) = ch9329::CH9329
-        .lock()
-        .unwrap()
-        .state_bits();
+    let ch = ch9329::CH9329.lock().unwrap();
+    let (connected, mods, keys, buttons) = ch.state_bits();
+    let media = ch.media();
+    let info = ch.device_info();
+    let baud = ch.baud();
+    drop(ch);
     let lease_left = if owner() == Owner::Api {
         match *DEADLINE.lock().unwrap() {
             Some(d) => d.checked_duration_since(Instant::now()).map(|d| d.as_millis() as u64),
@@ -522,8 +524,14 @@ fn state() -> String {
         .as_ref()
         .map(|p| p.to_string_lossy().to_string());
     let (mouse_coalesced, mouse_flushed) = ch9329::mouse_stats();
-    let (serial_frames, serial_errors, serial_reconnects, last_serial_error) =
-        ch9329::serial_stats();
+    let (
+        serial_frames,
+        serial_errors,
+        serial_reconnects,
+        serial_acks,
+        serial_device_errors,
+        last_serial_error,
+    ) = ch9329::serial_stats();
     json!({
         "ok": true,
         "connected": connected,
@@ -532,12 +540,19 @@ fn state() -> String {
         "lease_ms_left": lease_left,
         "mods": mods,
         "keys": keys,
+        "media": media,
         "buttons": buttons,
+        "model": info.map(|i| i.model_text()).unwrap_or("unknown"),
+        "firmware": info.map(|i| i.version_text()).unwrap_or_default(),
+        "usb_enum": info.map(|i| i.usb_enum).unwrap_or(0),
+        "baud": baud,
         "mouse_coalesced": mouse_coalesced,
         "mouse_flushed": mouse_flushed,
         "serial_frames": serial_frames,
         "serial_errors": serial_errors,
         "serial_reconnects": serial_reconnects,
+        "serial_acks": serial_acks,
+        "serial_device_errors": serial_device_errors,
         "last_serial_error": last_serial_error,
         "sock": sock,
         "preempt": *PREEMPT,
