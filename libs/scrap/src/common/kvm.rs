@@ -1,12 +1,21 @@
-//! KVM 采集源：USB HDMI 采集卡（UVC / MJPG）→ RGBA 帧。
+//! KVM 采集源：PCIe HDMI 采集卡（V4L2）→ RGBA 帧。
 //!
-//! 与 `camera.rs` 的区别：不经过 nokhwa，直接用 GStreamer 管线，
-//! 可以稳定跑 1080p60（MJPG 解码），并且**不需要 X11 / 桌面会话**。
+//! PCIe 采集卡（AVMatrix VC12-4K / VC41 / VC42、ACASIS 4K/1080p/AHD 等）由
+//! `hwsvideo` 驱动暴露为标准 V4L2 节点，像素格式为 YUYV 4:2:2。这里直接用
+//! GStreamer 管线取帧，不需要 X11 / Wayland 桌面会话：
+//!
+//! `v4l2src → capsfilter → capssetter(Full Range) → videoconvert(RGBA) → appsink`
+//!
+//! PCIe 驱动会按请求的宽高在 CPU 上缩放，因此默认仍取 1080p；帧率默认不写死，
+//! 跟随 HDMI 输入。`VC_KVM_FORMAT` 仍可切换到 `mjpg` 等格式（兼容旧 USB 采集卡）。
 //!
 //! 参数来自环境变量（由主程序在 KVM 模式下从 RustDesk options 写入）：
-//! - `VC_KVM=1`           启用
-//! - `VC_KVM_DEVICE`      采集设备，默认 `/dev/video0`
-//! - `VC_KVM_WIDTH/HEIGHT/FPS` 目标分辨率与帧率，默认 1920x1080@60
+//! - `VC_KVM=1`            启用
+//! - `VC_KVM_DEVICE`       采集设备，默认 `/dev/video0`
+//! - `VC_KVM_WIDTH/HEIGHT` 目标分辨率，默认 1920x1080
+//! - `VC_KVM_FPS`          目标帧率，0/未设置 = 跟随输入
+//! - `VC_KVM_FORMAT`       像素格式，默认 `yuyv`
+//! - `VC_KVM_FULL_RANGE`   1 = 按 Full Range 重新标记（PCIe 卡默认输出全范围）
 
 use std::{
     io,
@@ -37,12 +46,57 @@ pub fn frame_size() -> Option<(usize, usize)> {
     }
 }
 
+/// 采集卡支持的像素格式。PCIe 卡（hwsvideo）固定输出 YUYV。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvmFormat {
+    Yuyv,
+    Uyvy,
+    Nv12,
+    Nv21,
+    I420,
+    Mjpeg,
+}
+
+impl KvmFormat {
+    fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "uyvy" => Self::Uyvy,
+            "nv12" => Self::Nv12,
+            "nv21" => Self::Nv21,
+            "i420" | "yu12" => Self::I420,
+            "mjpg" | "mjpeg" | "jpeg" => Self::Mjpeg,
+            _ => Self::Yuyv,
+        }
+    }
+
+    /// GStreamer 的原始格式名；`None` 表示需要先经过 `jpegdec`。
+    fn gst_raw_format(self) -> Option<&'static str> {
+        match self {
+            Self::Yuyv => Some("YUY2"),
+            Self::Uyvy => Some("UYVY"),
+            Self::Nv12 => Some("NV12"),
+            Self::Nv21 => Some("NV21"),
+            Self::I420 => Some("I420"),
+            Self::Mjpeg => None,
+        }
+    }
+
+    fn is_mjpeg(self) -> bool {
+        self == Self::Mjpeg
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KvmConfig {
     pub device: String,
     pub width: usize,
     pub height: usize,
+    /// 0 = 不限制，跟随 HDMI 输入
     pub fps: usize,
+    pub format: KvmFormat,
+    /// PCIe 采集卡输出 Full Range，v4l2src 却标成 Limited Range，
+    /// 需要用 capssetter 重新标记，否则 videoconvert 会做一次错误的范围扩张。
+    pub full_range: bool,
 }
 
 impl KvmConfig {
@@ -54,10 +108,15 @@ impl KvmConfig {
         let num = |key: &str, default: usize| {
             std::env::var(key)
                 .ok()
-                .and_then(|v| v.parse::<usize>().ok())
+                .and_then(|v| v.trim().parse::<usize>().ok())
                 .filter(|v| *v > 0)
                 .unwrap_or(default)
         };
+        let fps = std::env::var("VC_KVM_FPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(0);
         Some(Self {
             device: std::env::var("VC_KVM_DEVICE")
                 .ok()
@@ -65,9 +124,37 @@ impl KvmConfig {
                 .unwrap_or_else(|| "/dev/video0".to_owned()),
             width: num("VC_KVM_WIDTH", 1920),
             height: num("VC_KVM_HEIGHT", 1080),
-            fps: num("VC_KVM_FPS", 60),
+            fps,
+            format: KvmFormat::parse(&std::env::var("VC_KVM_FORMAT").unwrap_or_default()),
+            full_range: std::env::var("VC_KVM_FULL_RANGE")
+                .ok()
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+                .unwrap_or(true),
         })
     }
+}
+
+/// 拼出 GStreamer 管线描述。单独成函数，便于对格式/范围/帧率分支做测试。
+fn pipeline_description(cfg: &KvmConfig, capssetter: bool) -> String {
+    let mut desc = format!("v4l2src device={}", cfg.device);
+    let mut src_caps = match cfg.format.gst_raw_format() {
+        Some(format) => format!("video/x-raw,format={format}"),
+        None => "image/jpeg".to_owned(),
+    };
+    src_caps.push_str(&format!(",width={},height={}", cfg.width, cfg.height));
+    if cfg.fps > 0 {
+        src_caps.push_str(&format!(",framerate={}/1", cfg.fps));
+    }
+    desc.push_str(&format!(" ! {src_caps}"));
+    if cfg.format.is_mjpeg() {
+        desc.push_str(" ! jpegdec");
+    }
+    if cfg.full_range && capssetter {
+        desc.push_str(" ! capssetter caps=video/x-raw,colorimetry=2:3:5:1");
+    }
+    desc.push_str(" ! videoconvert ! video/x-raw,format=RGBA");
+    desc.push_str(" ! appsink name=kvm max-buffers=1 drop=true sync=false");
+    desc
 }
 
 pub struct KvmCapturer {
@@ -83,16 +170,13 @@ impl KvmCapturer {
     pub fn new(cfg: &KvmConfig) -> io::Result<Self> {
         let err = |msg: String| io::Error::new(io::ErrorKind::Other, msg);
         gst::init().map_err(|e| err(format!("gst init: {e}")))?;
-        // 采集卡只在高帧率档提供 MJPG；统一走 `image/jpeg` 再解码成 RGBA。
-        let desc = format!(
-            "v4l2src device={device} ! image/jpeg,width={w},height={h},framerate={fps}/1 \
-             ! jpegdec ! videoconvert ! video/x-raw,format=RGBA \
-             ! appsink name=kvm max-buffers=1 drop=true sync=false",
-            device = cfg.device,
-            w = cfg.width,
-            h = cfg.height,
-            fps = cfg.fps,
-        );
+        // `capssetter` 在 gst-plugins-bad 里；缺失时退化为不重标范围，画面仍可用。
+        let has_capssetter = gst::ElementFactory::find("capssetter").is_some();
+        if cfg.full_range && !has_capssetter {
+            log::warn!("KVM capturer: capssetter not found, full-range relabel disabled");
+        }
+        let desc = pipeline_description(cfg, has_capssetter);
+        log::info!("KVM capture pipeline: {desc}");
         let pipeline = gst::parse_launch(&desc)
             .map_err(|e| err(format!("pipeline parse: {e}")))?
             .downcast::<gst::Pipeline>()
@@ -157,6 +241,11 @@ impl TraitCapturer for KvmCapturer {
             FRAME_HEIGHT.store(height, Ordering::Relaxed);
             log::info!("KVM capture frame size: {width}x{height}");
         }
+        // 驱动忽略请求的尺寸、按输入分辨率出帧时，同步修正对外的宽高。
+        if width != self.width || height != self.height {
+            self.width = width;
+            self.height = height;
+        }
         let stride = info.stride()[0] as usize;
         let row = width * 4;
         if height == 0 || stride < row {
@@ -186,5 +275,57 @@ impl TraitCapturer for KvmCapturer {
 impl Drop for KvmCapturer {
     fn drop(&mut self) {
         let _ = self.pipeline.set_state(gst::State::Null);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config(format: KvmFormat) -> KvmConfig {
+        KvmConfig {
+            device: "/dev/video0".to_owned(),
+            width: 1920,
+            height: 1080,
+            fps: 0,
+            format,
+            full_range: true,
+        }
+    }
+
+    #[test]
+    fn parses_formats() {
+        assert_eq!(KvmFormat::parse("YUYV"), KvmFormat::Yuyv);
+        assert_eq!(KvmFormat::parse(" yu12 "), KvmFormat::I420);
+        assert_eq!(KvmFormat::parse("mjpg"), KvmFormat::Mjpeg);
+        assert_eq!(KvmFormat::parse("unknown"), KvmFormat::Yuyv);
+    }
+
+    #[test]
+    fn pcie_pipeline_uses_yuy2_without_fps_cap() {
+        let desc = pipeline_description(&config(KvmFormat::Yuyv), true);
+        assert!(desc.contains("format=YUY2,width=1920,height=1080"));
+        assert!(!desc.contains("framerate="));
+        assert!(desc.contains("capssetter caps=video/x-raw,colorimetry=2:3:5:1"));
+        assert!(desc.contains("videoconvert ! video/x-raw,format=RGBA"));
+    }
+
+    #[test]
+    fn mjpeg_pipeline_decodes_before_capssetter() {
+        let mut cfg = config(KvmFormat::Mjpeg);
+        cfg.fps = 60;
+        let desc = pipeline_description(&cfg, true);
+        assert!(desc.contains("image/jpeg,width=1920,height=1080,framerate=60/1"));
+        let jpeg = desc.find("jpegdec").unwrap();
+        let capsetter = desc.find("capssetter").unwrap();
+        assert!(jpeg < capsetter);
+    }
+
+    #[test]
+    fn limited_range_omits_capssetter() {
+        let mut cfg = config(KvmFormat::Yuyv);
+        cfg.full_range = false;
+        let desc = pipeline_description(&cfg, true);
+        assert!(!desc.contains("capssetter"));
     }
 }
