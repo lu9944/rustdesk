@@ -11,10 +11,10 @@
 //!
 //! 参数来自环境变量（由主程序在 KVM 模式下从 RustDesk options 写入）：
 //! - `VC_KVM=1`            启用
-//! - `VC_KVM_DEVICE`       采集设备，默认 `/dev/video0`
+//! - `VC_KVM_DEVICE`       采集设备；留空/`auto` 时自动扫描 V4L2 节点
 //! - `VC_KVM_WIDTH/HEIGHT` 目标分辨率，默认 1920x1080
 //! - `VC_KVM_FPS`          目标帧率，0/未设置 = 跟随输入
-//! - `VC_KVM_FORMAT`       像素格式，默认 `yuyv`
+//! - `VC_KVM_FORMAT`       像素格式；留空/`auto` 时按设备类型依次尝试（PCIe 先 YUYV，USB 先 MJPG）
 //! - `VC_KVM_FULL_RANGE`   1 = 按 Full Range 重新标记（PCIe 卡默认输出全范围）
 
 use std::{
@@ -94,6 +94,8 @@ pub struct KvmConfig {
     /// 0 = 不限制，跟随 HDMI 输入
     pub fps: usize,
     pub format: KvmFormat,
+    /// `VC_KVM_FORMAT` 留空/`auto`：按设备类型依次尝试，直到有一路出帧
+    pub auto_format: bool,
     /// PCIe 采集卡输出 Full Range，v4l2src 却标成 Limited Range，
     /// 需要用 capssetter 重新标记，否则 videoconvert 会做一次错误的范围扩张。
     pub full_range: bool,
@@ -117,27 +119,118 @@ impl KvmConfig {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|v| *v > 0)
             .unwrap_or(0);
+        let device = std::env::var("VC_KVM_DEVICE")
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("auto"))
+            .or_else(detect_capture_device)
+            .unwrap_or_else(|| "/dev/video0".to_owned());
+        let format = std::env::var("VC_KVM_FORMAT").unwrap_or_default();
+        let auto_format = matches!(format.trim().to_ascii_lowercase().as_str(), "" | "auto");
         Some(Self {
-            device: std::env::var("VC_KVM_DEVICE")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| "/dev/video0".to_owned()),
+            device,
             width: num("VC_KVM_WIDTH", 1920),
             height: num("VC_KVM_HEIGHT", 1080),
             fps,
-            format: KvmFormat::parse(&std::env::var("VC_KVM_FORMAT").unwrap_or_default()),
+            format: KvmFormat::parse(&format),
+            auto_format,
             full_range: std::env::var("VC_KVM_FULL_RANGE")
                 .ok()
                 .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
                 .unwrap_or(true),
         })
     }
+
+    /// 自动模式返回尝试顺序；显式配置时只试用户指定的格式。
+    fn candidate_formats(&self) -> Vec<KvmFormat> {
+        if !self.auto_format {
+            return vec![self.format];
+        }
+        format_candidates(is_usb_device(&self.device))
+    }
+}
+
+/// 扫描 `/sys/class/video4linux`，优先选择采集卡节点（PCIe / USB），跳过普通摄像头。
+fn detect_capture_device() -> Option<String> {
+    let mut best: Option<(u8, usize, String)> = None;
+    for entry in std::fs::read_dir("/sys/class/video4linux").ok()?.flatten() {
+        let node = entry.file_name().to_string_lossy().to_string();
+        let Some(index) = node
+            .strip_prefix("video")
+            .and_then(|s| s.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let path = format!("/dev/{node}");
+        if !std::path::Path::new(&path).exists() {
+            continue;
+        }
+        let name = std::fs::read_to_string(entry.path().join("name"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        let score =
+            if name.contains("hwsvideo") || name.contains("huhd") || name.contains("avmatrix") {
+                100
+            } else if name.contains("capture") || name.contains("hdmi") {
+                80
+            } else if name.contains("uvc")
+                || name.contains("usb video")
+                || name.contains("usb3")
+                || name.contains("av to usb")
+            {
+                60
+            } else if name.contains("webcam")
+                || name.contains("integrated camera")
+                || name.contains("camera")
+            {
+                10
+            } else {
+                30
+            };
+        if best
+            .as_ref()
+            .map_or(true, |(s, i, _)| score > *s || (score == *s && index < *i))
+        {
+            best = Some((score, index, path));
+        }
+    }
+    best.map(|(_, _, path)| path)
+}
+
+/// USB 采集卡通常用 MJPG，PCIe 卡（hwsvideo）用 YUYV。
+fn is_usb_device(device: &str) -> bool {
+    let node = device.rsplit('/').next().unwrap_or(device);
+    let name = std::fs::read_to_string(format!("/sys/class/video4linux/{node}/name"))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    name.contains("usb") || name.contains("uvc")
+}
+
+/// 自动模式下的格式尝试顺序。
+fn format_candidates(usb: bool) -> Vec<KvmFormat> {
+    let mut formats = if usb {
+        vec![KvmFormat::Mjpeg, KvmFormat::Yuyv]
+    } else {
+        vec![KvmFormat::Yuyv, KvmFormat::Mjpeg]
+    };
+    for format in [
+        KvmFormat::Uyvy,
+        KvmFormat::Nv12,
+        KvmFormat::Nv21,
+        KvmFormat::I420,
+    ] {
+        if !formats.contains(&format) {
+            formats.push(format);
+        }
+    }
+    formats
 }
 
 /// 拼出 GStreamer 管线描述。单独成函数，便于对格式/范围/帧率分支做测试。
-fn pipeline_description(cfg: &KvmConfig, capssetter: bool) -> String {
+fn pipeline_description(cfg: &KvmConfig, format: KvmFormat, capssetter: bool) -> String {
     let mut desc = format!("v4l2src device={}", cfg.device);
-    let mut src_caps = match cfg.format.gst_raw_format() {
+    let mut src_caps = match format.gst_raw_format() {
         Some(format) => format!("video/x-raw,format={format}"),
         None => "image/jpeg".to_owned(),
     };
@@ -146,7 +239,7 @@ fn pipeline_description(cfg: &KvmConfig, capssetter: bool) -> String {
         src_caps.push_str(&format!(",framerate={}/1", cfg.fps));
     }
     desc.push_str(&format!(" ! {src_caps}"));
-    if cfg.format.is_mjpeg() {
+    if format.is_mjpeg() {
         desc.push_str(" ! jpegdec");
     }
     if cfg.full_range && capssetter {
@@ -175,7 +268,32 @@ impl KvmCapturer {
         if cfg.full_range && !has_capssetter {
             log::warn!("KVM capturer: capssetter not found, full-range relabel disabled");
         }
-        let desc = pipeline_description(cfg, has_capssetter);
+        let formats = cfg.candidate_formats();
+        let mut errors = Vec::new();
+        for format in formats {
+            match Self::try_new(cfg, format, has_capssetter) {
+                Ok(capturer) => {
+                    if cfg.auto_format {
+                        log::info!("KVM capturer: using {format:?} on {}", cfg.device);
+                    }
+                    return Ok(capturer);
+                }
+                Err(e) => {
+                    log::warn!("KVM capturer: {format:?} on {} failed: {e}", cfg.device);
+                    errors.push(format!("{format:?}: {e}"));
+                }
+            }
+        }
+        Err(err(format!(
+            "no usable KVM capture format on {} ({})",
+            cfg.device,
+            errors.join("; ")
+        )))
+    }
+
+    fn try_new(cfg: &KvmConfig, format: KvmFormat, has_capssetter: bool) -> io::Result<Self> {
+        let err = |msg: String| io::Error::new(io::ErrorKind::Other, msg);
+        let desc = pipeline_description(cfg, format, has_capssetter);
         log::info!("KVM capture pipeline: {desc}");
         let pipeline = gst::parse_launch(&desc)
             .map_err(|e| err(format!("pipeline parse: {e}")))?
@@ -191,9 +309,12 @@ impl KvmCapturer {
             .map_err(|e| err(format!("set playing: {e}")))?;
         // 预热：v4l2 打开 + 首个关键帧通常需要几百毫秒，
         // 不预热的话视频服务第一次 frame() 就会超时并把服务重启（表现为黑屏）。
-        let warmup = gst::ClockTime::from_seconds(5);
+        // 自动模式要试多个格式，缩短单次等待，避免启动过慢。
+        let warmup_ms = if cfg.auto_format { 3000 } else { 5000 };
+        let warmup = gst::ClockTime::from_mseconds(warmup_ms);
         if appsink.try_pull_sample(warmup).is_none() {
-            log::warn!("KVM capturer: no frame within 5s of pipeline start");
+            let _ = pipeline.set_state(gst::State::Null);
+            return Err(err(format!("no frame within {warmup_ms}ms")));
         }
         Ok(Self {
             pipeline,
@@ -289,6 +410,7 @@ mod tests {
             height: 1080,
             fps: 0,
             format,
+            auto_format: false,
             full_range: true,
         }
     }
@@ -303,7 +425,8 @@ mod tests {
 
     #[test]
     fn pcie_pipeline_uses_yuy2_without_fps_cap() {
-        let desc = pipeline_description(&config(KvmFormat::Yuyv), true);
+        let cfg = config(KvmFormat::Yuyv);
+        let desc = pipeline_description(&cfg, KvmFormat::Yuyv, true);
         assert!(desc.contains("format=YUY2,width=1920,height=1080"));
         assert!(!desc.contains("framerate="));
         assert!(desc.contains("capssetter caps=video/x-raw,colorimetry=2:3:5:1"));
@@ -314,7 +437,7 @@ mod tests {
     fn mjpeg_pipeline_decodes_before_capssetter() {
         let mut cfg = config(KvmFormat::Mjpeg);
         cfg.fps = 60;
-        let desc = pipeline_description(&cfg, true);
+        let desc = pipeline_description(&cfg, KvmFormat::Mjpeg, true);
         assert!(desc.contains("image/jpeg,width=1920,height=1080,framerate=60/1"));
         let jpeg = desc.find("jpegdec").unwrap();
         let capsetter = desc.find("capssetter").unwrap();
@@ -325,7 +448,36 @@ mod tests {
     fn limited_range_omits_capssetter() {
         let mut cfg = config(KvmFormat::Yuyv);
         cfg.full_range = false;
-        let desc = pipeline_description(&cfg, true);
+        let desc = pipeline_description(&cfg, KvmFormat::Yuyv, true);
         assert!(!desc.contains("capssetter"));
+    }
+
+    #[test]
+    fn auto_format_prefers_device_appropriate_order() {
+        // PCIe 采集卡先试 YUYV，USB 采集卡先试 MJPG
+        let pcie = format_candidates(false);
+        assert_eq!(pcie.first(), Some(&KvmFormat::Yuyv));
+        assert_eq!(pcie.get(1), Some(&KvmFormat::Mjpeg));
+        let usb = format_candidates(true);
+        assert_eq!(usb.first(), Some(&KvmFormat::Mjpeg));
+        assert_eq!(usb.get(1), Some(&KvmFormat::Yuyv));
+        // 不重复
+        let mut deduped = usb.clone();
+        deduped.dedup();
+        assert_eq!(deduped.len(), usb.len());
+    }
+
+    #[test]
+    fn explicit_format_only_tries_once() {
+        let cfg = config(KvmFormat::Mjpeg);
+        assert_eq!(cfg.candidate_formats(), vec![KvmFormat::Mjpeg]);
+    }
+
+    #[test]
+    fn auto_format_uses_candidates() {
+        let mut cfg = config(KvmFormat::Yuyv);
+        cfg.auto_format = true;
+        // /dev/video0 在测试机上可能是任意设备，这里只验证会走候选列表
+        assert!(cfg.candidate_formats().len() > 1);
     }
 }

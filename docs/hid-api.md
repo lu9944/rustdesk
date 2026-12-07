@@ -67,13 +67,13 @@ VC_KVM=1 ./rustdesk --server
 
 ```toml
 [options]
-kvm-device = "/dev/video0"         # PCIe 采集卡（hwsvideo）；多输入卡按 /dev/videoN 选择
+kvm-device = "auto"                # auto/留空 = 扫描采集卡；也可固定 /dev/videoN
 kvm-width = "1920"                 # 请求分辨率；驱动会在 CPU 上缩放到该尺寸
 kvm-height = "1080"
 kvm-fps = ""                       # 留空/0 = 跟随 HDMI 输入帧率
-kvm-format = "yuyv"                # PCIe 卡固定 YUYV；旧 USB 卡可设 mjpg
+kvm-format = "auto"                # auto/留空 = PCIe 先 YUYV、USB 先 MJPG，失败再回退
 kvm-full-range = "1"               # PCIe 卡输出 Full Range，需要重新标记
-kvm-serial = "/dev/ttyACM0"        # 留空/路径不存在时自动扫描
+kvm-serial = ""                    # 留空/路径不存在时自动扫描
 kvm-baud = "921600"                # 首选速率，自动探测会继续尝试其他速率
 kvm-auto-baud = "1"                # 1=自动探测；探测到 CH9329F 时自动提速到 921600
 kvm-mouse = "absolute"   # absolute（默认）或 relative
@@ -86,6 +86,12 @@ kvm-auto-resolution = "0"    # 1 = 用采集卡实际帧尺寸更新绝对坐标
 管线为 `v4l2src → capsfilter → capssetter(Full Range) → videoconvert(RGBA)`；
 不需要 X11 / Wayland。运行 RustDesk 的用户需要对 `/dev/video*` 有读写权限
 （通常加入 `video` 组）。
+
+`kvm-device` 留空或设为 `auto` 时，启动会扫描 `/sys/class/video4linux`，
+优先选择 `hwsvideo`/PCIe、`UVC`/USB 采集卡，普通摄像头排在最后；
+`kvm-format` 留空或设为 `auto` 时，PCIe 卡先试 YUYV、USB 卡先试 MJPG，
+管线 3 秒内收不到首帧就自动换下一种格式。固定设备/格式时直接填具体值即可，
+显式配置只尝试该设备/格式。
 
 串口设备建议使用 `/dev/serial/by-id/...` 稳定路径；CH9329F 通常枚举为
 `/dev/ttyACM*`，普通 CH9329 常见 `/dev/ttyUSB*`。运行 RustDesk 的用户需要对
