@@ -205,6 +205,8 @@ const String kOptionAllowWebSocket = "allow-websocket";
 const String kOptionAllowInsecureTLSFallback = "allow-insecure-tls-fallback";
 const String kOptionDisableUdp = "disable-udp";
 const String kOptionEnableFlutterHttpOnRust = "enable-flutter-http-on-rust";
+const String kOptionServerConfigPresets = "server-config-presets";
+const String kOptionServerConfigActivePreset = "server-config-active-preset";
 
 // builtin options
 const String kOptionHideServerSetting = "hide-server-settings";
