@@ -14,11 +14,12 @@
 | 运行用户 | `vconsole` |
 | socket | `/run/video-console/hid.sock` |
 | socket 权限 | `0660`，属主/属组 `vconsole:vconsole` |
-| CH9329 串口 | `/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0` |
+| CH9329 / CH9329F 串口 | 自动探测（CH9329F 常见 `/dev/ttyACM0`，普通 CH9329 常见 `/dev/ttyUSB*`） |
+| 串口速率 | 自动探测；CH9329F 会自动提速到 921600bps，普通 CH9329 最高 115200bps |
 | 协议 | Unix `SOCK_STREAM`，UTF-8，一行一个 JSON |
 | 认证 | 无；完全依赖 socket 文件权限 |
 
-第三方程序不能直接打开 `/dev/ttyUSB*`：`serialport` 打开时设置了 `TIOCEXCL`，RustDesk 运行期间第二个进程会拿到 `EBUSY`。即使能打开，CH9329 内部只有一份按键/修饰键/鼠标按键状态，两边会互相覆盖。所以统一走本文的 socket。
+第三方程序不能直接打开 `/dev/ttyUSB*` / `/dev/ttyACM*`：`serialport` 打开时设置了 `TIOCEXCL`，RustDesk 运行期间第二个进程会拿到 `EBUSY`。即使能打开，CH9329 内部只有一份按键/修饰键/鼠标按键状态，两边会互相覆盖。所以统一走本文的 socket。
 
 查看当前状态：
 
@@ -249,12 +250,19 @@ connect → state → claim → 若干输入命令 → release → close
   "lease_ms_left": null,
   "mods": 0,
   "keys": [0, 0, 0, 0, 0, 0],
+  "media": 0,
   "buttons": 0,
+  "model": "CH9329F",
+  "firmware": "V1.0",
+  "usb_enum": 1,
+  "baud": 921600,
   "mouse_coalesced": 0,
   "mouse_flushed": 0,
   "serial_frames": 2,
   "serial_errors": 0,
   "serial_reconnects": 0,
+  "serial_acks": 2,
+  "serial_device_errors": 0,
   "last_serial_error": null,
   "sock": "/run/video-console/hid.sock",
   "preempt": true
@@ -263,15 +271,21 @@ connect → state → claim → 若干输入命令 → release → close
 
 | 字段 | 含义 |
 | --- | --- |
-| `connected` | CH9329 串口是否已打开 |
+| `connected` | CH9329 串口是否已打开且读线程正常 |
 | `owner` | `none` / `remote` / `api` |
 | `remote_conn` | 最近产生远程输入的连接 id；没有则为 0 |
 | `lease_ms_left` | 租约剩余毫秒；非 `api` owner 时为 `null` |
 | `mods` | 当前修饰键位图 |
 | `keys` | 当前按下的 6 个 HID usage |
+| `media` | 当前媒体键位图（CMD 0x03） |
 | `buttons` | 当前鼠标按键位图 |
+| `model` | `CH9329F` / `CH9329` / `unknown`（GET_INFO 探活） |
+| `firmware` | 芯片版本，例如 `V1.0` |
+| `usb_enum` | 芯片 USB 端是否已被被控机枚举：1 是 |
+| `baud` | 实际连接的波特率 |
 | `mouse_coalesced` / `mouse_flushed` | 鼠标移动合并计数 / 实际写出计数 |
 | `serial_frames` / `serial_errors` / `serial_reconnects` | 串口帧数 / 写失败次数 / 自动重连次数 |
+| `serial_acks` / `serial_device_errors` | 芯片正常应答 / 芯片错误码次数 |
 | `last_serial_error` | 最近一次串口错误，正常为 `null` |
 | `sock` | 实际 socket 路径 |
 | `preempt` | 远程输入是否会抢占脚本 |

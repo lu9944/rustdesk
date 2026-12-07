@@ -1,4 +1,4 @@
-# CH9329 HID API 使用文档
+# CH9329 / CH9329F HID API 使用文档
 
 面向需要在 KVM 主机上注入键鼠的第三方程序（自动化脚本、测试工具、自研中控等）。
 
@@ -19,7 +19,7 @@ KVM 模式下，RustDesk 同时承担三件事：
    RustDesk 控制端 ────▶│ rustdesk --server (VC_KVM=1) │
                         │                              │
                         │  采集卡 /dev/video0 ──▶ 视频 │
-                        │  CH9329  /dev/ttyUSB0 ──▶ 被控机键鼠 │
+                        │  CH9329F /dev/ttyACM0 ─▶ 被控机键鼠 │
                         └──────────────┬───────────────┘
                                        │ Unix socket，行分隔 JSON
                         ┌──────────────▼───────────────┐
@@ -27,11 +27,11 @@ KVM 模式下，RustDesk 同时承担三件事：
                         └──────────────────────────────┘
 ```
 
-- 被控机通过 USB 看到的是 CH9329 模拟出来的键盘和鼠标。
+- 被控机通过 USB 看到的是 CH9329/CH9329F 模拟出来的键盘和鼠标。
 - RustDesk 进程独占 CH9329 串口，同时接受远程观众和本机脚本的输入。
 - 本机第三方程序**不能直接打开串口**，只能通过本文描述的 Unix socket 注入。
 
-## 2. 为什么不能直接打开 `/dev/ttyUSB0`
+## 2. 为什么不能直接打开 `/dev/ttyUSB0` / `/dev/ttyACM0`
 
 `serialport` 打开串口时会设置 `TIOCEXCL`（独占）。RustDesk 运行期间，第二个进程再 `open()` 会直接得到 `EBUSY`。
 
@@ -50,30 +50,60 @@ KVM 模式下，RustDesk 同时承担三件事：
 
 1. RustDesk 使用带 `kvm` feature 的构建，运行在 Linux 上，并以服务端模式启动。
 2. 进程环境变量 `VC_KVM=1`（必须由启动环境设置，配置文件里的 `kvm-*` 不能代替它）。
-3. CH9329 已连接，且配置了串口：
+3. CH9329 / CH9329F 已连接。串口可以显式配置，也可以留空自动扫描：
 
 ```bash
+# CH9329F 常见路径与速率；首次连接会通过 GET_INFO 自动识别
 VC_KVM=1 \
-VC_KVM_SERIAL=/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0 \
-VC_KVM_BAUD=115200 \
+VC_KVM_SERIAL=/dev/ttyACM0 \
+VC_KVM_BAUD=921600 \
 ./rustdesk --server
+
+# 也可以完全交给自动探测：
+VC_KVM=1 ./rustdesk --server
 ```
 
 也可以在 RustDesk 配置文件的 `[options]` 中设置（服务启动时由 `kvm_apply_options()` 写入环境变量，非空时优先于同名环境变量）：
 
 ```toml
 [options]
-kvm-serial = "/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0"
-kvm-baud = "115200"
-kvm-mouse = "absolute"   # absolute（默认）或 relative
-kvm-width = "1920"
+kvm-device = "/dev/video0"         # PCIe 采集卡（hwsvideo）；多输入卡按 /dev/videoN 选择
+kvm-width = "1920"                 # 请求分辨率；驱动会在 CPU 上缩放到该尺寸
 kvm-height = "1080"
+kvm-fps = ""                       # 留空/0 = 跟随 HDMI 输入帧率
+kvm-format = "yuyv"                # PCIe 卡固定 YUYV；旧 USB 卡可设 mjpg
+kvm-full-range = "1"               # PCIe 卡输出 Full Range，需要重新标记
+kvm-serial = "/dev/ttyACM0"        # 留空/路径不存在时自动扫描
+kvm-baud = "921600"                # 首选速率，自动探测会继续尝试其他速率
+kvm-auto-baud = "1"                # 1=自动探测；探测到 CH9329F 时自动提速到 921600
+kvm-mouse = "absolute"   # absolute（默认）或 relative
 kvm-release-merge-ms = "60"  # 松开合并窗口，10–200ms
 kvm-acceleration = "0.0"     # 相对鼠标加速，0 = 关闭
 kvm-auto-resolution = "0"    # 1 = 用采集卡实际帧尺寸更新绝对坐标
 ```
 
-串口设备建议使用 `/dev/serial/by-id/...` 稳定路径。运行 RustDesk 的用户需要对串口有读写权限（通常加入 `dialout` 组）。
+画面侧：PCIe 卡由 `hwsvideo` 驱动提供 `/dev/video*`，像素格式为 YUYV，
+管线为 `v4l2src → capsfilter → capssetter(Full Range) → videoconvert(RGBA)`；
+不需要 X11 / Wayland。运行 RustDesk 的用户需要对 `/dev/video*` 有读写权限
+（通常加入 `video` 组）。
+
+串口设备建议使用 `/dev/serial/by-id/...` 稳定路径；CH9329F 通常枚举为
+`/dev/ttyACM*`，普通 CH9329 常见 `/dev/ttyUSB*`。运行 RustDesk 的用户需要对
+串口有读写权限（通常加入 `dialout` 组）。
+
+### 3.0 CH9329 与 CH9329F 的差异
+
+- 连接时先发 `GET_INFO`（CMD 0x01）探活：`variant == 0x46`（'F'）即 CH9329F。
+- CH9329F 支持 921600bps；普通 CH9329 最高 115200bps。
+- 自动模式下按“首选速率 → 921600 → 115200 → 57600 → 9600”依次尝试。
+- 在低于 921600 的速率上发现 CH9329F 时，会读出 50 字节配置、把波特率字段
+  改成 921600、写回并复位芯片；配置保存在芯片 flash，后续启动直接高速连接。
+- 自动提速失败会把旧波特率写回去，并按原速率继续使用；可用
+  `kvm-auto-baud = "0"` 完全关闭探测/提速，严格使用 `kvm-baud`。
+- CH9329F 的配置应答有一个固件怪癖：`LEN` 仍为 50，但实际返回 65 字节数据；
+  读取逻辑同时兼容 50/65 字节。
+- 运行时会排空芯片 ACK，避免高速模式下应答堆积；错误码计入
+  `serial_device_errors`。
 
 ### 3.1 socket 路径
 
@@ -124,7 +154,13 @@ sudo install -d -m 2775 -g vc-hid /run/video-console
 响应：
 
 ```json
-{"ok":true,"connected":true,"owner":"none","remote_conn":0,"lease_ms_left":null,"mods":0,"keys":[0,0,0,0,0,0],"buttons":0,"mouse_coalesced":0,"mouse_flushed":0,"serial_frames":0,"serial_errors":0,"serial_reconnects":0,"last_serial_error":null,"sock":"/run/video-console/hid.sock","preempt":true}
+{"ok":true,"connected":true,"owner":"none","remote_conn":0,"lease_ms_left":null,
+ "mods":0,"keys":[0,0,0,0,0,0],"media":0,"buttons":0,
+ "model":"CH9329F","firmware":"V1.0","usb_enum":1,"baud":921600,
+ "mouse_coalesced":0,"mouse_flushed":0,
+ "serial_frames":0,"serial_errors":0,"serial_reconnects":0,
+ "serial_acks":0,"serial_device_errors":0,"last_serial_error":null,
+ "sock":"/run/video-console/hid.sock","preempt":true}
 ```
 
 事件（没有 `ok` 字段，用 `event` 区分）：
@@ -277,7 +313,20 @@ VC_HID_PREEMPT=0
   "lease_ms_left": 28431,
   "mods": 1,
   "keys": [4,0,0,0,0,0],
+  "media": 0,
   "buttons": 0,
+  "model": "CH9329F",
+  "firmware": "V1.0",
+  "usb_enum": 1,
+  "baud": 921600,
+  "mouse_coalesced": 0,
+  "mouse_flushed": 0,
+  "serial_frames": 0,
+  "serial_errors": 0,
+  "serial_reconnects": 0,
+  "serial_acks": 0,
+  "serial_device_errors": 0,
+  "last_serial_error": null,
   "sock": "/run/video-console/hid.sock",
   "preempt": true
 }
@@ -285,12 +334,19 @@ VC_HID_PREEMPT=0
 
 | 字段 | 含义 |
 | --- | --- |
-| `connected` | CH9329 串口是否已打开 |
+| `connected` | CH9329 串口是否已打开且读线程正常 |
 | `owner` | `none` / `remote` / `api` |
 | `lease_ms_left` | 租约剩余毫秒；非 `api` owner 时为 `null` |
 | `mods` | 当前修饰键位图（见第 7 节） |
 | `keys` | 当前按下的 6 个 HID usage，未占用为 0 |
+| `media` | 当前媒体键位图（CMD 0x03） |
 | `buttons` | 当前鼠标按键位图：左 1 / 右 2 / 中 4 |
+| `model` | `CH9329F` / `CH9329` / `unknown`（GET_INFO 探活结果） |
+| `firmware` | 芯片版本，例如 `V1.0` |
+| `usb_enum` | 芯片 USB 端是否已被被控机枚举：1 是 |
+| `baud` | 实际连接的波特率 |
+| `serial_acks` | 芯片正常应答帧数 |
+| `serial_device_errors` | 芯片返回错误码（0xE1–0xE6）的次数 |
 | `sock` | 实际 socket 路径 |
 | `preempt` | 远程输入是否会抢占脚本 |
 
@@ -384,6 +440,7 @@ VC_HID_PREEMPT=0
 - `down=false, press=false` 是普通松开：短按（按住 <250ms）立即上报；按住超过 250ms 的键才进入最多 60ms 的合并窗口，用于把 Linux 客户端的「松开+按下」自动重复对合并成长按。需要立即抬起时用 `key_press` 或 `release_all`。
 - `down=true` 和 `press=true` 同时出现时按 `down` 处理。
 - 修饰键不要用 `usage=0xE0–0xE7` 发送，使用 `mods` 位图。
+- 媒体键（`0x7F` 静音、`0x80` 音量+、`0x81` 音量-、`0xCD` 播放/暂停、`0xB5` 下一首、`0xB6` 上一首、`0xB7` 停止）会自动走 CH9329 的 CMD 0x03 媒体报文，不会进入 6 键数组；`key_press` 同样适用。
 
 ### 6.8 `key_press`
 
@@ -685,11 +742,11 @@ API 只接受 0–7，即左/右/中三键；侧键不在当前接口范围内�
 - 短按（按住 <250ms）松开立即上报；长按超过 250ms 的键，松开后最多有 `kvm-release-merge-ms`（默认 60ms）的合并窗口；对延迟敏感的点击请用 `key_press`。
 - 鼠标移动会在服务端按 5ms 合并：绝对坐标 latest-wins，相对位移累加；按键/滚轮到达时先 flush 之前的移动，保证顺序。
 - `state` 返回里的 `mouse_coalesced` / `mouse_flushed` 可以用来确认合并比例；合并计数远大于写出计数说明高频移动被有效压缩。
-- `serial_frames` / `serial_errors` / `serial_reconnects` / `last_serial_error` 用来判断串口是否稳定；`serial_reconnects` 增长说明运行中发生过拔插或写失败。
+- `serial_frames` / `serial_errors` / `serial_reconnects` / `serial_acks` / `serial_device_errors` / `last_serial_error` 用来判断串口是否稳定；`serial_reconnects` 增长说明运行中发生过拔插或写失败，`serial_device_errors` 增长说明芯片拒绝了某条命令（通常是参数/状态竞争）。
 - 相对模式默认是线性 `kvm-sensitivity`；设置 `kvm-acceleration > 0` 后，会按移动速度叠加一个加速因子（速度越快放大越多，最大 3 倍）。
 - `kvm-auto-resolution=1` 时，绝对坐标会用采集卡实际帧尺寸更新；如果采集卡对目标分辨率做了缩放，保持 `0` 并使用 `kvm-width/height` 指定目标分辨率。
 - 相对移动和滚轮会按 ±120 分帧；一次很大的移动会产生多帧串口数据。
-- 串口默认 115200，实际吞吐有限；高频鼠标移动建议合并后再发。
+- 串口默认优先 921600（CH9329F）；普通 CH9329 会自动回退到 115200/57600/9600。高频鼠标移动仍建议合并后再发。
 
 ## 11. 故障排查
 
@@ -747,16 +804,18 @@ KVM key merge timeout: released [0x29] keys=[]
 ## 12. 已知限制
 
 - 文本输入只展开 ASCII 可打印字符；没有 IME/中文输入，非 ASCII 字符会被跳过。
-- 支持键盘 usage 1–231 以及常用媒体键（静音/音量/播放/上一首/下一首/停止）、F13–F24、常用国际键；浏览器键（0x221 及以上）超出单字节 HID 报文，暂不支持。
+- 支持键盘 usage 1–231 以及常用媒体键（静音/音量/播放/上一首/下一首/停止）、F13–F24、常用国际键；媒体键走 CH9329 独立的 CMD 0x03 报文，浏览器键（0x221 及以上）超出单字节 HID 报文，暂不支持。
 - 没有独立的“设置修饰键”命令；鼠标操作也不能带修饰键（Ctrl+点击暂不支持）。
 - 绝对鼠标坐标依赖 `kvm-width` / `kvm-height`，或开启 `kvm-auto-resolution` 后使用采集帧尺寸；`wheel` 在绝对模式下依赖最近一次 `mouse_abs`。
 - `owner=remote` 是粘性的，远程不断开脚本就抢不回租约（除非 `VC_HID_PREEMPT=0`）。
 - socket 没有认证，安全边界完全依赖文件系统权限。
-- 一个进程只能接一个 CH9329；多台被控机需要多实例/多串口。
+- 一个进程只能接一个 CH9329/CH9329F；多台被控机需要多实例/多串口。
+- `kvm-auto-baud=1` 时探测到 CH9329F 会写芯片配置并复位；如果主机/线材不支持
+  921600，自动提速会失败并回退，必要时用 `kvm-auto-baud="0"` 固定旧速率。
 
 ## 13. 参考
 
 - `src/server/hid_api.rs`：socket 服务、租约、JSON 协议。
 - `src/server/ch9329.rs`：CH9329 帧格式、按键状态机、HID 映射。
 - `src/server/connection.rs`、`src/server/input_service.rs`：远程输入如何接入/抢占。
-- `libs/scrap/src/common/kvm.rs`：采集卡画面源。
+- `libs/scrap/src/common/kvm.rs`：采集卡画面源（PCIe/hwsvideo，默认 YUYV）。
