@@ -207,6 +207,8 @@ const String kOptionDisableUdp = "disable-udp";
 const String kOptionEnableFlutterHttpOnRust = "enable-flutter-http-on-rust";
 const String kOptionServerConfigPresets = "server-config-presets";
 const String kOptionServerConfigActivePreset = "server-config-active-preset";
+const String kOptionProxyConfigPresets = "proxy-config-presets";
+const String kOptionProxyConfigActivePreset = "proxy-config-active-preset";
 
 // builtin options
 const String kOptionHideServerSetting = "hide-server-settings";

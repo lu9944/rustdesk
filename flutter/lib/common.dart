@@ -3125,6 +3125,77 @@ Future<void> setActiveServerConfigPreset(String name) async {
 }
 
 
+/// A named, savable proxy configuration preset. Same pattern as
+/// [ServerConfigPreset] but for Socks5/HTTP proxy settings.
+class ProxyConfigPreset {
+  String name;
+  String proxy;
+  String username;
+  String password;
+
+  ProxyConfigPreset({
+    required this.name,
+    String? proxy,
+    String? username,
+    String? password,
+  })  : proxy = proxy?.trim() ?? '',
+        username = username?.trim() ?? '',
+        password = password ?? '';
+
+  Map<String, dynamic> toJson() => {
+        'name': name,
+        'proxy': proxy,
+        'username': username,
+        'password': password,
+      };
+
+  factory ProxyConfigPreset.fromJson(Map<String, dynamic> json) {
+    return ProxyConfigPreset(
+      name: (json['name'] ?? '').toString(),
+      proxy: json['proxy']?.toString(),
+      username: json['username']?.toString(),
+      password: json['password']?.toString(),
+    );
+  }
+}
+
+List<ProxyConfigPreset> getProxyConfigPresets() {
+  String raw;
+  try {
+    raw = bind.mainGetOptionSync(key: kOptionProxyConfigPresets);
+  } catch (_) {
+    return [];
+  }
+  raw = raw.trim();
+  if (raw.isEmpty) return [];
+  try {
+    final list = jsonDecode(raw);
+    if (list is! List) return [];
+    return list
+        .whereType<Map<String, dynamic>>()
+        .map(ProxyConfigPreset.fromJson)
+        .where((p) => p.name.isNotEmpty)
+        .toList();
+  } catch (e) {
+    debugPrint("Failed to parse proxy-config-presets: $e");
+    return [];
+  }
+}
+
+Future<void> setProxyConfigPresets(List<ProxyConfigPreset> presets) async {
+  final json = jsonEncode(presets.map((p) => p.toJson()).toList());
+  await bind.mainSetOption(key: kOptionProxyConfigPresets, value: json);
+}
+
+String getActiveProxyConfigPreset() {
+  return bind.mainGetOptionSync(key: kOptionProxyConfigActivePreset);
+}
+
+Future<void> setActiveProxyConfigPreset(String name) async {
+  await bind.mainSetOption(key: kOptionProxyConfigActivePreset, value: name);
+}
+
+
 Widget dialogButton(String text,
     {required VoidCallback? onPressed,
     bool isOutline = false,
