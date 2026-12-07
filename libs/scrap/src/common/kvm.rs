@@ -151,7 +151,7 @@ impl KvmConfig {
 }
 
 /// 扫描 `/sys/class/video4linux`，优先选择采集卡节点（PCIe / USB），跳过普通摄像头。
-fn detect_capture_device() -> Option<String> {
+pub fn detect_capture_device() -> Option<String> {
     let mut best: Option<(u8, usize, String)> = None;
     for entry in std::fs::read_dir("/sys/class/video4linux").ok()?.flatten() {
         let node = entry.file_name().to_string_lossy().to_string();
@@ -198,12 +198,18 @@ fn detect_capture_device() -> Option<String> {
     best.map(|(_, _, path)| path)
 }
 
-/// USB 采集卡通常用 MJPG，PCIe 卡（hwsvideo）用 YUYV。
-fn is_usb_device(device: &str) -> bool {
+/// 读取 V4L2 节点在 sysfs 里的设备名（读不到时返回空串）。
+pub fn device_name(device: &str) -> String {
     let node = device.rsplit('/').next().unwrap_or(device);
-    let name = std::fs::read_to_string(format!("/sys/class/video4linux/{node}/name"))
+    std::fs::read_to_string(format!("/sys/class/video4linux/{node}/name"))
         .unwrap_or_default()
-        .to_ascii_lowercase();
+        .trim()
+        .to_owned()
+}
+
+/// USB 采集卡通常用 MJPG，PCIe 卡（hwsvideo）用 YUYV。
+pub fn is_usb_device(device: &str) -> bool {
+    let name = device_name(device).to_ascii_lowercase();
     name.contains("usb") || name.contains("uvc")
 }
 

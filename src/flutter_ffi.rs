@@ -1019,6 +1019,31 @@ pub fn main_get_option_sync(key: String) -> SyncReturn<String> {
     SyncReturn(get_option(key))
 }
 
+/// KVM 面板状态（JSON）。Linux 以外的平台返回 supported=false。
+pub fn main_kvm_status() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        crate::kvm::status_json()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        r#"{"supported":false}"#.to_owned()
+    }
+}
+
+/// 启动/停止 KVM agent，返回切换后的状态 JSON。
+pub fn main_kvm_set_enabled(enabled: bool) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        crate::kvm::set_enabled(enabled)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = enabled;
+        r#"{"supported":false}"#.to_owned()
+    }
+}
+
 pub fn main_get_error() -> String {
     get_error()
 }

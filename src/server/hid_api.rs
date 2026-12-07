@@ -556,6 +556,13 @@ fn state() -> String {
         "last_serial_error": last_serial_error,
         "sock": sock,
         "preempt": *PREEMPT,
+        // 供普通 RustDesk 的 KVM 面板显示
+        "device_id": crate::ipc::get_id(),
+        "kvm_device": std::env::var("VC_KVM_DEVICE").unwrap_or_default(),
+        "kvm_width": std::env::var("VC_KVM_WIDTH").ok(),
+        "kvm_height": std::env::var("VC_KVM_HEIGHT").ok(),
+        "kvm_fps": std::env::var("VC_KVM_FPS").ok(),
+        "kvm_format": std::env::var("VC_KVM_FORMAT").unwrap_or_else(|_| "auto".into()),
     })
     .to_string()
 }
