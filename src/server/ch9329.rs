@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use hbb_common::lazy_static::lazy_static;
 use hbb_common::log;
-use hbb_common::message_proto::{ControlKey, KeyEvent, MouseEvent};
+use base::message_proto::{ControlKey, KeyEvent, MouseEvent};
 use hbb_common::protobuf::EnumOrUnknown;
 use serialport::{ClearBuffer, SerialPort};
 
@@ -193,8 +193,8 @@ static SERIAL_DEVICE_ERRORS: AtomicU64 = AtomicU64::new(0);
 lazy_static! {
     /// 待写出的鼠标移动：绝对坐标 latest-wins，相对位移累加。
     /// 按键/滚轮事件到达时先 flush，保证顺序不变。
-    static ref PENDING_MOUSE: Mutex<Option<(i32, MouseEvent)>> = Mutex::new(None);
-    static ref LAST_SERIAL_ERROR: Mutex<Option<String>> = Mutex::new(None);
+    static ref PENDING_MOUSE: std::sync::Mutex<Option<(i32, MouseEvent)>> = std::sync::Mutex::new(None);
+    static ref LAST_SERIAL_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     /// `VC_KVM_KEY_DEBUG=1`：记录每条键事件和实际发出的键盘报文。
     static ref KEY_DEBUG: bool = std::env::var("VC_KVM_KEY_DEBUG")
         .map(|v| v.trim() == "1")
@@ -205,7 +205,7 @@ lazy_static! {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(60)
         .clamp(10, 200);
-    static ref SERIAL_CFG: Mutex<Option<SerialConfig>> = Mutex::new(None);
+    static ref SERIAL_CFG: std::sync::Mutex<Option<SerialConfig>> = std::sync::Mutex::new(None);
 }
 
 fn release_merge() -> Duration {
@@ -2147,7 +2147,7 @@ pub fn handle_key(evt: &KeyEvent, conn_id: i32) {
     let press = evt.press;
     let up = !down && !press;
     // 需要精确修饰位图的特殊组合键，不能走普通按键路径。
-    if let Some(hbb_common::message_proto::key_event::Union::ControlKey(k)) = evt.union {
+    if let Some(base::message_proto::key_event::Union::ControlKey(k)) = evt.union {
         let key = k.enum_value_or_default();
         if let Some(bit) = control_key_modifier(key) {
             ch.modifier(bit, down, up);
@@ -2171,14 +2171,14 @@ pub fn handle_key(evt: &KeyEvent, conn_id: i32) {
     }
     // 文本输入：input_string/移动端软键盘用 Seq + press=true；Translate 模式的
     // 逐键 Seq 是 down=true、press=false，必须跳过，否则会和 Chr 重复。
-    if let Some(hbb_common::message_proto::key_event::Union::Seq(seq)) = &evt.union {
+    if let Some(base::message_proto::key_event::Union::Seq(seq)) = &evt.union {
         if press {
             ch.type_text(seq, modifiers);
         }
         return;
     }
     // 客户端（Linux/macOS）发的是 X11 keycode：修饰键要先更新状态
-    if let Some(hbb_common::message_proto::key_event::Union::Chr(kc)) = evt.union {
+    if let Some(base::message_proto::key_event::Union::Chr(kc)) = evt.union {
         match x11_keycode(kc) {
             Some(KeyAction::Modifier(bit)) => {
                 ch.modifier(bit, down, up);
@@ -2193,10 +2193,10 @@ pub fn handle_key(evt: &KeyEvent, conn_id: i32) {
         }
     }
     let usage = match evt.union {
-        Some(hbb_common::message_proto::key_event::Union::ControlKey(k)) => {
+        Some(base::message_proto::key_event::Union::ControlKey(k)) => {
             control_key_usage(k.enum_value_or_default())
         }
-        Some(hbb_common::message_proto::key_event::Union::Unicode(u)) => char::from_u32(u)
+        Some(base::message_proto::key_event::Union::Unicode(u)) => char::from_u32(u)
             .and_then(|c| {
                 let (usage, shift) = ascii_usage(c)?;
                 if shift {
@@ -2204,7 +2204,7 @@ pub fn handle_key(evt: &KeyEvent, conn_id: i32) {
                 }
                 Some(usage)
             }),
-        Some(hbb_common::message_proto::key_event::Union::Chr(code)) => scancode_usage(code),
+        Some(base::message_proto::key_event::Union::Chr(code)) => scancode_usage(code),
         _ => None,
     };
     if let Some(usage) = usage {
